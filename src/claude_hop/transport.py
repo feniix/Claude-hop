@@ -4,15 +4,18 @@
 this machine, and rsync runs purely locally. Integration tests use this;
 it also works for syncing to a mounted disk.
 
-Safety: rsync always runs with ``-u`` (newer file wins) and never with
-``--delete`` — a sync can only add or update, never remove. It runs with
-``-rlt`` rather than ``-a``: no devices or special files (a FIFO would hang
-the remap), and no permissions, so a merge never changes the mode of an
-existing file or directory (new ones get the source mode minus the umask).
+Safety: rsync into a session directory always runs with ``-u`` (newer file
+wins) and never with ``--delete`` — a sync can only add or update, never
+remove. Only claude-hop's own pull cache is mirrored with ``--delete``. It
+runs with ``-rlt`` rather than ``-a``: no devices or special files (a FIFO
+would hang the remap), and no permissions, so a merge never changes the mode
+of an existing file or directory (new ones get the source mode minus the
+umask).
 """
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -107,6 +110,7 @@ class Transport:
                 ["ssh", self.host, command],
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
@@ -120,6 +124,20 @@ class Transport:
 
     def remote_arg(self, path: str) -> str:
         return self._remote_arg(path)
+
+    def list_projects(self) -> list[str]:
+        """Every path under the remote projects dir, relative to it."""
+        root = self.remote_projects
+        if not self.host:
+            return [
+                os.path.relpath(os.path.join(d, name), root)
+                for d, dirs, files in os.walk(root)
+                for name in dirs + files
+            ]
+        r = self.run_ssh(f"cd {shlex.quote(root)} && find . -print0", timeout=120)
+        if r.returncode != 0:
+            raise TransportError(f"could not list {root} on {self.host}: {r.stderr.strip()}")
+        return [p[2:] for p in r.stdout.split("\0") if p.startswith("./")]
 
     def remote_exists(self, path: str) -> bool:
         if not self.host:
@@ -153,6 +171,7 @@ class Transport:
         newer_wins: bool = True,
         exclude_from: str | None = None,
         checksum: bool = False,
+        mirror: bool = False,
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
@@ -164,9 +183,14 @@ class Transport:
         names a file of extra exclude patterns. ``checksum`` compares
         contents, not size and mtime, to find files that differ (``-u``
         still keeps a newer destination file).
+        ``mirror=True`` makes dst an exact copy of src (``--delete``, no
+        ``-u``), with every dir kept writable. It is only for claude-hop's
+        own pull cache, never a session directory.
         """
         cmd = ["rsync", "-rlt", "--itemize-changes", "--exclude", "*.tmp"]
-        if newer_wins:
+        if mirror:
+            cmd += ["--delete", "--chmod=Du+rwx"]
+        elif newer_wins:
             cmd.append("-u")
         if exclude_from:
             cmd.append(f"--exclude-from={exclude_from}")
