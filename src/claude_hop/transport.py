@@ -4,8 +4,9 @@
 this machine, and rsync runs purely locally. Integration tests use this;
 it also works for syncing to a mounted disk.
 
-Safety: rsync always runs with ``-u`` (newer file wins) and never with
-``--delete`` — a sync can only add or update, never remove.
+Safety: rsync into a session directory always runs with ``-u`` (newer file
+wins) and never with ``--delete`` — a sync can only add or update, never
+remove. Only claude-hop's own pull cache is mirrored with ``--delete``.
 """
 
 from __future__ import annotations
@@ -82,6 +83,9 @@ def classify_ssh_error(host: str, stderr: str) -> ProbeResult:
 class Transport:
     host: str  # SSH host or alias; "" = local-path mode
     remote_home: str
+    # descriptors every rsync inherits: a pull passes its locks, so an rsync
+    # still running after its parent was killed keeps holding them
+    pass_fds: tuple[int, ...] = ()
 
     @property
     def remote_projects(self) -> str:
@@ -160,6 +164,7 @@ class Transport:
         dry_run: bool = False,
         newer_wins: bool = True,
         mirror: bool = False,
+        checksum: bool = False,
         excludes: Sequence[str] = (),
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
@@ -167,23 +172,28 @@ class Transport:
         ``-u`` keeps whichever file is newer; nothing is ever deleted.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
         dry-run that surfaces files a real merge skipped.
-        ``mirror=True`` makes dst an exact copy of src (``--delete``, no
-        ``-u``). It is only for claude-hop's own pull cache, never a
-        session directory. ``excludes`` are extra rsync exclude patterns
-        (which also protect matching files in dst from ``--delete``).
+        ``mirror=True`` makes dst an exact copy of src's regular files and
+        dirs (``--delete``, no ``-u``), skipping symlinks and keeping every
+        copy writable by its owner. It is only for claude-hop's own pull
+        cache, never a session directory. ``checksum=True`` compares file
+        contents instead of size and mtime. ``excludes`` are extra rsync
+        exclude patterns (which also protect matching files in dst from
+        ``--delete``).
         """
         cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
         for pattern in excludes:
             cmd += ["--exclude", pattern]
         if mirror:
-            cmd.append("--delete")
+            cmd += ["--delete", "--no-links", "--chmod=Du+rwx,Fu+rw"]
         elif newer_wins:
             cmd.append("-u")
+        if checksum:
+            cmd.append("--checksum")
         if dry_run:
             cmd.append("--dry-run")
         cmd += [src, dst]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, pass_fds=self.pass_fds)
         except FileNotFoundError as e:
             raise TransportError("rsync not found on this machine — install it first") from e
         if r.returncode != 0:

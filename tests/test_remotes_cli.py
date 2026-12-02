@@ -128,7 +128,7 @@ def test_remove_with_yes(cfg_env):
     assert list(config_mod.load(cfg_path).remotes) == ["mac"]
 
 
-def test_remove_deletes_only_unused_pull_caches(cfg_env):
+def test_remove_deletes_only_the_removed_remotes_pull_cache(cfg_env):
     write, cfg_path, tmp_path = cfg_env
     mac, pad = homes_for(tmp_path, "mac", "pad")
     write({"mac": mac, "pad": pad})
@@ -137,12 +137,16 @@ def test_remove_deletes_only_unused_pull_caches(cfg_env):
         name: sync_mod.pull_cache_dir(r, home)
         for name, r in config_mod.load(cfg_path).remotes.items()
     }
-    for cache in caches.values():
+    other_config = caches["pad"].with_name("elsewhere-123456789abc")  # another --config's
+    not_ours = caches["pad"].with_name("notes")
+    for cache in [*caches.values(), other_config, not_ours]:
         cache.mkdir(parents=True)
     result = runner.invoke(app, ["remotes", "remove", "pad", "--yes"])
     assert result.exit_code == 0, result.output
     assert not caches["pad"].exists()
     assert caches["mac"].exists()
+    assert other_config.exists()
+    assert not_ours.exists()
 
 
 def test_rename_keeps_pull_cache(cfg_env):

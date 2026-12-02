@@ -165,36 +165,46 @@ REMAP_FORMAT = 1
 
 
 def sync_remapped_tree(
-    src_root: Path,
+    sources: Mapping[str, Path],
     dest_root: Path,
     mapper: PathMapper,
-    only: set[str] | None = None,
-) -> None:
-    """Keep ``dest_root`` a remapped mirror of ``src_root``, rewriting only
-    what changed since the last call.
+    *,
+    scratch: Path,
+    rebuild: bool = False,
+) -> bool:
+    """Keep ``dest_root`` the remapped form of ``sources`` (project dir name
+    -> the dir holding it), rewriting only what changed since the last call.
 
     ``remap_tree`` rebuilds everything; this is its incremental form for a
-    staging dir that outlives one run. A file is redone when its remapped
-    copy is missing, carries a different mtime, or is older (by ctime) than
-    a rewrite of its source: rsync replacing a file bumps its ctime even
-    when it keeps the mtime. Files and project dirs that disappeared from
-    ``src_root`` are dropped (only within the projects ``only`` names, when
-    given). Different mappings or a new ``REMAP_FORMAT`` invalidate the
-    whole mirror; both are recorded beside ``dest_root``, not in it, since
-    it is merged as is.
+    staging dir that outlives one run. A manifest beside ``dest_root`` (not
+    in it: it is merged as is) records, for every output, which source file
+    produced it and that file's size, mtime, ctime and inode. An output is
+    redone when any of those changed, when another source now wins its path,
+    or when the output itself was touched. Outputs whose source disappeared
+    are dropped. Different mappings or a new ``REMAP_FORMAT`` redo
+    everything, as does ``rebuild``. Temp files go in ``scratch``, which
+    must be on the same filesystem and outside ``dest_root``.
 
-    When several source projects remap to the same directory, the last one
-    in sorted order wins for a file both have, as with ``remap_tree``; files
-    only one of them has are all kept. On a case-insensitive filesystem,
-    names that differ only in case count as the same.
+    When several projects remap to the same directory, the last one in
+    sorted order wins for a file both have; files only one of them has are
+    all kept. On a case-insensitive filesystem, names that differ only in
+    case count as the same. Symlinks are skipped.
+
+    Returns whether an existing copy made with other mappings (or another
+    format) was discarded.
     """
-    stamp = dest_root.with_name(dest_root.name + ".mapper")
-    fingerprint = json.dumps({"format": REMAP_FORMAT, "pairs": mapper.pairs})
-    if dest_root.exists() and (not stamp.is_file() or stamp.read_text() != fingerprint):
-        shutil.rmtree(dest_root)
+    manifest_path = dest_root.with_name(dest_root.name + ".manifest")
+    legacy_stamp = dest_root.with_name(dest_root.name + ".mapper")
+    fingerprint = {"format": REMAP_FORMAT, "pairs": [list(p) for p in mapper.pairs]}
+    previous, files = _read_manifest(manifest_path, legacy_stamp)
+    changed = previous is not None and previous != fingerprint
+    if changed or rebuild or previous is None:
+        files = {}
+        if dest_root.exists():
+            shutil.rmtree(dest_root)
+    legacy_stamp.unlink(missing_ok=True)
     dest_root.mkdir(parents=True, exist_ok=True)
-    stamp.write_text(fingerprint)
-    fold = case_insensitive(dest_root.parent)  # probe outside the merged tree
+    fold = case_insensitive(scratch)  # probe outside the merged tree
     for stray in dest_root.iterdir():
         if not stray.is_dir() or stray.is_symlink():
             stray.unlink()  # only project dirs belong at the top: it is merged as is
@@ -205,14 +215,15 @@ def sync_remapped_tree(
 
     # Plan every output first, so a project that shares its target dir with
     # another can't treat the other's files as stale.
-    plan: dict[str, tuple[Path, Path]] = {}  # key -> (source, output)
+    plan: dict[str, tuple[str, Path, Path]] = {}  # key -> (source id, source, output)
     targets: dict[str, Path] = {}
-    for proj in sorted(p for p in src_root.iterdir() if p.is_dir() and not p.is_symlink()):
-        if only is not None and proj.name not in only:
+    for name in sorted(sources):
+        proj = sources[name]
+        if proj.is_symlink() or not proj.is_dir():
             continue
-        target = dest_root / mapper.remap_dirname(proj.name)
+        target = dest_root / mapper.remap_dirname(name)
         target = targets.setdefault(key(target), target)
-        target.mkdir(exist_ok=True)
+        plan[key(target)] = (name, proj, target)
         blocked: list[str] = []  # dirs whose path another project's file holds
         for f in sorted(proj.rglob("*")):
             if f.is_symlink():
@@ -221,30 +232,43 @@ def sync_remapped_tree(
             k = key(out)
             if any(k.startswith(b + "/") for b in blocked):
                 continue
-            if k in plan and plan[k][0].is_dir() != f.is_dir():
+            if k in plan and plan[k][1].is_dir() != f.is_dir():
                 # a file and a dir at one path, from two projects: the first wins
                 if f.is_dir():
                     blocked.append(k)
                 continue
-            plan[k] = (f, out)
+            plan[k] = (f"{name}/{f.relative_to(proj)}", f, out)
 
-    for _k, (f, out) in sorted(plan.items()):
-        if f.is_dir():
-            if out.exists() and not out.is_dir():
-                out.unlink()
-            out.mkdir(parents=True, exist_ok=True)
-            continue
-        if out.is_dir() and not out.is_symlink():
-            shutil.rmtree(out)
-        if _is_current(f, out):
-            continue
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(f".{out.name}.claude-hop-tmp")
-        if f.suffix == ".jsonl":
-            remap_file(f, tmp, mapper)
-        else:
-            shutil.copy2(f, tmp)
-        os.replace(tmp, out)
+    written: dict[str, list] = {}
+    try:
+        for k, (src_id, f, out) in sorted(plan.items()):
+            if f.is_dir():
+                if out.is_symlink() or (out.exists() and not out.is_dir()):
+                    out.unlink()
+                out.mkdir(parents=True, exist_ok=True)
+                continue
+            if out.is_dir() and not out.is_symlink():
+                shutil.rmtree(out)
+            entry = _fingerprint(src_id, f)
+            if files.get(k) == entry + _out_stat(out):
+                written[k] = files[k]
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=scratch)
+            os.close(fd)
+            tmp = Path(tmp_name)
+            try:
+                if f.suffix == ".jsonl":
+                    remap_file(f, tmp, mapper)
+                else:
+                    shutil.copy2(f, tmp)
+                os.replace(tmp, out)
+            finally:
+                tmp.unlink(missing_ok=True)
+            written[k] = entry + _out_stat(out)
+    finally:
+        # what is on disk now, even if a later file failed
+        _write_manifest(manifest_path, fingerprint, written)
 
     for target in targets.values():
         for stale in sorted(target.rglob("*"), reverse=True):
@@ -253,10 +277,43 @@ def sync_remapped_tree(
                     shutil.rmtree(stale)
                 else:
                     stale.unlink()
-    if only is None:
-        for leftover in dest_root.iterdir():
-            if key(leftover) not in targets:
-                shutil.rmtree(leftover)
+    for leftover in dest_root.iterdir():
+        if key(leftover) not in targets:
+            shutil.rmtree(leftover)
+    return changed
+
+
+def _fingerprint(src_id: str, src: Path) -> list:
+    s = src.stat(follow_symlinks=False)
+    return [src_id, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino]
+
+
+def _out_stat(out: Path) -> list:
+    try:
+        o = out.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return [None, None]
+    return [o.st_size, o.st_mtime_ns]
+
+
+def _read_manifest(path: Path, legacy: Path) -> tuple[dict | None, dict[str, list]]:
+    """The (format, pairs) a staging dir was made with, and its outputs."""
+    try:
+        data = json.loads(path.read_text())
+        return {"format": data["format"], "pairs": data["pairs"]}, data["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:  # 0.4.x pull caches kept only a stamp
+        data = json.loads(legacy.read_text())
+        return {"format": data["format"], "pairs": [list(p) for p in data["pairs"]]}, {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+
+
+def _write_manifest(path: Path, fingerprint: dict, files: dict[str, list]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({**fingerprint, "files": files}))
+    os.replace(tmp, path)
 
 
 def case_insensitive(directory: Path) -> bool:
@@ -267,14 +324,6 @@ def case_insensitive(directory: Path) -> bool:
         return os.path.exists(os.path.join(directory, os.path.basename(probe).swapcase()))
     finally:
         os.unlink(probe)
-
-
-def _is_current(src: Path, out: Path) -> bool:
-    try:
-        s, o = src.stat(follow_symlinks=False), out.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return s.st_mtime_ns == o.st_mtime_ns and o.st_ctime_ns >= s.st_ctime_ns
 
 
 def remap_file(src: Path, out: Path, mapper: PathMapper) -> None:

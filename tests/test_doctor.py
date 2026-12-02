@@ -264,6 +264,10 @@ def test_pull_cache_reported_and_unused_ones_flagged(homes, tmp_path, quiet_env)
     checks = by_name(doctor.run_checks(cfg_path, local))
     assert checks["pull cache"].status == doctor.OK
 
+    (sync.pull_cache_root(local) / "not-a-cache").mkdir()
+    checks = by_name(doctor.run_checks(cfg_path, local))
+    assert checks["pull cache"].status == doctor.OK  # only dirs claude-hop names count
+
     unused = sync.pull_cache_root(local) / "gone-123456789abc"
     unused.mkdir()
     checks = by_name(doctor.run_checks(cfg_path, local))

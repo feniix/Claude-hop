@@ -71,7 +71,7 @@ then pull reproduces your files byte for byte.
 | `claude-hop status [REMOTE]` | Table of local projects, session counts, and the remapped name each gets on the remote; flags ambiguous mappings. |
 | `claude-hop diff [REMOTE]` | What would sync, in both directions, without writing anything. |
 | `claude-hop push [REMOTE]` | Send local sessions to a remote machine. `--all` pushes to every remote. |
-| `claude-hop pull [REMOTE]` | Fetch a remote's sessions and merge them in. `--all` pulls from every remote. |
+| `claude-hop pull [REMOTE]` | Fetch a remote's sessions and merge them in. `--all` pulls from every remote; `--refresh` compares by content instead of size and time. |
 | `claude-hop doctor [REMOTE]` | Environment checks: SSH, rsync versions, config, running Claude Code, stale staging dirs, pull cache size. Checks every remote by default. |
 | `claude-hop remotes` | List configured remotes (`--check` probes them over SSH). |
 | `claude-hop remotes add/remove/rename` | Manage remotes; `add` runs the same wizard as init. |
@@ -122,14 +122,26 @@ extras (history/agents/skills) are skipped.
 
 - **Merge, never clobber.** rsync runs with `-u` (newer file wins) and never
   with `--delete` — a sync can only add or update sessions, never remove.
+  A pull leaves alone any path that is a file on one side and a folder (or a
+  symlink) on the other, and lists it, since rsync would replace it.
 - **Staging, not in-place.** Remapping happens in a staging dir (a temp dir
   for push; for pull, a private per-remote cache under `~/.cache/claude-hop/`
   that makes the next pull incremental, at about twice the remote's session
   store in disk space); `~/.claude/projects/` is only ever touched by the
-  merge itself.
+  merge itself. The cache is the only place claude-hop mirrors with
+  `--delete`; it skips symlinks and never follows one. Like the merge, it
+  trusts rsync's size-and-time check: a file rewritten at the same size and
+  time, or a host alias pointed at another machine, needs `pull --refresh`.
+  A `pull --dry-run` or `diff` writes no sessions; it updates the pull cache
+  if one exists, and never creates one.
+- **One pull at a time.** A pull into the same `~/.claude/projects/`, or
+  using the same cache, as one already running stops with an error (an
+  rsync left running by a killed pull still counts as running).
 - **Refuses to run alongside Claude Code.** Sessions are flushed to disk on
   exit, so syncing mid-session would miss your latest work. Override with
-  `--force` if you know what you're doing.
+  `--force` if you know what you're doing. A pull checks again just before
+  it writes, but it is a process check: it can't see a Claude Code on
+  another machine writing to a shared disk.
 - **First-pull backup.** The first pull that would merge into existing local
   sessions offers a tarball backup (`~/.claude/backups/`) before touching
   anything.

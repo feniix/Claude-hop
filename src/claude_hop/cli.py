@@ -445,6 +445,11 @@ def _summary_block(report: sync_mod.SyncReport) -> None:
     console.print(f"[green]✓[/green] {verb} {report.total_files} file(s)")
 
 
+def _render_cache_note(report: sync_mod.SyncReport) -> None:
+    if report.cache:
+        console.print(f"[dim]updated the pull cache at {report.cache}[/dim]")
+
+
 def _render_git_advisory(report: sync_mod.SyncReport) -> None:
     if not report.git:
         return
@@ -464,8 +469,24 @@ def _render_git_advisory(report: sync_mod.SyncReport) -> None:
 
 def _render_report(report: sync_mod.SyncReport, done_msg: str) -> None:
     if report.dry_run:
-        console.print("[cyan]dry run — nothing was written[/cyan]")
+        console.print("[cyan]dry run — no sessions were written[/cyan]")
     _summary_block(report)
+    _render_cache_note(report)
+    if report.conflicts:
+        console.print(
+            f"[yellow]⚠ {len(report.conflicts)} path(s) left alone — a file on one side "
+            "is a folder (or a link) on the other:[/yellow]"
+        )
+        for path in report.conflicts:
+            console.print(f"  [dim]{path}[/dim]")
+    if report.stale:
+        console.print(
+            f"[yellow]⚠ {len(report.stale)} file(s) still hold paths from the old mappings "
+            "(same time and size as the remote's copy):[/yellow]"
+        )
+        for path in report.stale:
+            console.print(f"  [dim]{path}[/dim]")
+        console.print("  rewrite them with [bold]claude-hop pull --refresh[/bold]")
     if report.skipped:
         console.print(
             f"[yellow]⚠ {len(report.skipped)} file(s) skipped — destination copy is newer:[/yellow]"
@@ -562,6 +583,12 @@ def pull(
     verbose: bool = typer.Option(
         False, "--verbose", "-v", help="List files skipped because the destination was newer."
     ),
+    refresh: bool = typer.Option(
+        False,
+        "--refresh",
+        help="Compare the pull cache and local sessions by content, not size and time "
+        "(slower; repairs what that quick check misses).",
+    ),
 ) -> None:
     """Fetch a remote's sessions and merge them in (merge, newer file wins)."""
     cfg = _load_config()
@@ -582,6 +609,8 @@ def pull(
                 projects=selectors or None,
                 dry_run=dry_run,
                 force=True,
+                allow_running=force,
+                refresh=refresh,
                 verbose=verbose,
                 confirm=confirm,
                 log=_prefixed_log(name),
@@ -597,6 +626,8 @@ def pull(
             projects=selectors or None,
             dry_run=dry_run,
             force=True,
+            allow_running=force,
+            refresh=refresh,
             verbose=verbose,
             confirm=confirm,
             log=_log,
@@ -612,7 +643,8 @@ def diff(
         None, metavar="[REMOTE] [PROJECTS]...", help=_ARGS_HELP
     ),
 ) -> None:
-    """Show what would sync in each direction, without writing anything."""
+    """Show what would sync in each direction. Writes no sessions; it does
+    update an existing pull cache."""
     cfg = _load_config()
     home = _local_home()
     remote, selectors = _split_remote_args(cfg, args or [])
@@ -638,16 +670,16 @@ def diff(
         console.print(f"[yellow]~[/yellow] {e}")
     console.print(f"\n[bold]Incoming[/bold] (pull ← {where})")
     try:
-        _summary_block(
-            sync_mod.pull(
-                cfg,
-                remote=target.name,
-                local_home=home,
-                projects=selection,
-                dry_run=True,
-                force=True,
-            )
+        incoming = sync_mod.pull(
+            cfg,
+            remote=target.name,
+            local_home=home,
+            projects=selection,
+            dry_run=True,
+            force=True,
         )
+        _summary_block(incoming)
+        _render_cache_note(incoming)
     except _FAILURES as e:
         console.print(f"[yellow]~[/yellow] {e}")
 
@@ -799,11 +831,16 @@ def remove(
         raise _fail(e) from e
     if not yes:
         typer.confirm(f"Remove remote {name!r}?", abort=True)
-    del cfg.remotes[name]
+    removed = cfg.remotes.pop(name)
     config_mod.save(cfg, _config_path())
     console.print(f"[green]✓[/green] removed {name!r}")
-    for cache in sync_mod.remove_unused_pull_caches(cfg, _local_home()):
-        console.print(f"[dim]deleted its pull cache {cache}[/dim]")
+    try:
+        cache = sync_mod.remove_pull_cache(cfg, removed, _local_home())
+    except (SyncError, OSError) as e:
+        err_console.print(f"[yellow]⚠ its pull cache was not deleted: {e}[/yellow]")
+    else:
+        if cache:
+            console.print(f"[dim]deleted its pull cache {cache}[/dim]")
     if not cfg.remotes:
         console.print(
             "[yellow]⚠ no remotes left — push/pull won't work until you add one[/yellow]"

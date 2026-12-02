@@ -13,7 +13,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -22,14 +22,16 @@ from claude_hop.remap import PathMapper, encode_path
 _CWD_SCAN_LINES = 25  # per session file
 
 
-def recover_path(project_dir: Path) -> tuple[str | None, bool]:
-    """Recover the project's real path from its session files.
+def recover_path(project_dir: Path, name: str | None = None) -> tuple[str | None, bool]:
+    """Recover the project's real path from its session files. ``name`` is
+    the project's encoded name when the dir itself is named otherwise.
 
     Returns ``(path, ambiguous)``:
     - ``(path, False)``  — a cwd was found and encode(cwd) matches the dir
     - ``(None, True)``   — cwd(s) found but none match the dir name
     - ``(None, False)``  — no parseable cwd anywhere
     """
+    name = project_dir.name if name is None else name
     saw_cwd = False
     for session in sorted(project_dir.glob("*.jsonl")):
         try:
@@ -44,7 +46,7 @@ def recover_path(project_dir: Path) -> tuple[str | None, bool]:
                     if not isinstance(cwd, str) or not cwd:
                         continue
                     saw_cwd = True
-                    if encode_path(cwd) == project_dir.name:
+                    if encode_path(cwd) == name:
                         return cwd, False
         except OSError:
             continue
@@ -80,21 +82,34 @@ def find_outside_home(
     mapper: PathMapper,
     only: set[str] | None = None,
 ) -> OutsideReport:
-    report = OutsideReport()
     if not projects_dir.is_dir():
-        return report
-    for proj in sorted(p for p in projects_dir.iterdir() if p.is_dir()):
-        if only is not None and proj.name not in only:
+        return OutsideReport()
+    return find_outside_home_in(
+        {
+            p.name: p
+            for p in projects_dir.iterdir()
+            if p.is_dir() and (only is None or p.name in only)
+        },
+        local_home,
+        mapper,
+    )
+
+
+def find_outside_home_in(
+    projects: Mapping[str, Path], local_home: str | Path, mapper: PathMapper
+) -> OutsideReport:
+    """``find_outside_home`` over project dirs named explicitly (name -> dir)."""
+    report = OutsideReport()
+    for name in sorted(projects):
+        if not is_outside_home(name, local_home, mapper):
             continue
-        if not is_outside_home(proj.name, local_home, mapper):
-            continue
-        path, ambiguous = recover_path(proj)
+        path, ambiguous = recover_path(projects[name], name)
         if path is not None:
-            report.validated[proj.name] = path
+            report.validated[name] = path
         elif ambiguous:
-            report.ambiguous.append(proj.name)
+            report.ambiguous.append(name)
         else:
-            report.undetermined.append(proj.name)
+            report.undetermined.append(name)
     return report
 
 

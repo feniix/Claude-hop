@@ -324,8 +324,8 @@ def _check_pull_cache(checks: list[Check], cfg: Config, local_home: Path) -> Non
             Check(
                 "pull cache",
                 WARN,
-                f"{detail}; {len(unused)} no configured remote uses "
-                f"(e.g. {unused[0]}) — safe to delete",
+                f"{detail}; {len(unused)} not used by any remote in this config "
+                f"(e.g. {unused[0]}) — delete it if no other config uses it",
             )
         )
     else:
