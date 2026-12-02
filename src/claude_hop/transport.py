@@ -142,16 +142,27 @@ class Transport:
             )
 
     def rsync(
-        self, src: str, dst: str, *, dry_run: bool = False, newer_wins: bool = True
+        self,
+        src: str,
+        dst: str,
+        *,
+        dry_run: bool = False,
+        newer_wins: bool = True,
+        mirror: bool = False,
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
         ``-u`` keeps whichever file is newer; nothing is ever deleted.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
         dry-run that surfaces files a real merge skipped.
+        ``mirror=True`` makes dst an exact copy of src (``--delete``, no
+        ``-u``). It is only for claude-hop's own pull cache, never a
+        session directory.
         """
         cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
-        if newer_wins:
+        if mirror:
+            cmd.append("--delete")
+        elif newer_wins:
             cmd.append("-u")
         if dry_run:
             cmd.append("--dry-run")

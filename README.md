@@ -122,8 +122,10 @@ extras (history/agents/skills) are skipped.
 
 - **Merge, never clobber.** rsync runs with `-u` (newer file wins) and never
   with `--delete` — a sync can only add or update sessions, never remove.
-- **Staging, not in-place.** Remapping happens in a temp dir;
-  `~/.claude/projects/` is only ever touched by the merge itself.
+- **Staging, not in-place.** Remapping happens in a staging dir (a temp dir
+  for push; for pull, a per-remote cache under `~/.cache/claude-hop/` that
+  makes the next pull incremental); `~/.claude/projects/` is only ever
+  touched by the merge itself.
 - **Refuses to run alongside Claude Code.** Sessions are flushed to disk on
   exit, so syncing mid-session would miss your latest work. Override with
   `--force` if you know what you're doing.

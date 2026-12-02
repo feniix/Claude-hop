@@ -12,6 +12,8 @@ rewrite as ordered, single-pass string substitution.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 from collections.abc import Iterable, Mapping
@@ -154,6 +156,74 @@ def remap_tree(
                 remap_file(f, out, mapper)
             else:
                 shutil.copy2(f, out)
+
+
+def sync_remapped_tree(
+    src_root: Path,
+    dest_root: Path,
+    mapper: PathMapper,
+    only: set[str] | None = None,
+) -> None:
+    """Keep ``dest_root`` a remapped mirror of ``src_root``, rewriting only
+    what changed since the last call.
+
+    ``remap_tree`` rebuilds everything; this is its incremental form for a
+    staging dir that outlives one run. A file is redone when its remapped
+    copy is missing, carries a different mtime, or is older (by ctime) than
+    a rewrite of its source — rsync replacing a file bumps its ctime even
+    when it keeps the mtime. Files and project dirs that disappeared from
+    ``src_root`` are dropped (only for the projects ``only`` names, when
+    given). A different set of mappings invalidates the whole mirror; they
+    are recorded beside ``dest_root``, not in it, which is merged as is.
+    """
+    stamp = dest_root.with_name(dest_root.name + ".mapper")
+    fingerprint = json.dumps(mapper.pairs)
+    if dest_root.exists() and (not stamp.is_file() or stamp.read_text() != fingerprint):
+        shutil.rmtree(dest_root)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(fingerprint)
+
+    wanted: set[str] = set()
+    for proj in sorted(p for p in src_root.iterdir() if p.is_dir()):
+        if only is not None and proj.name not in only:
+            continue
+        target = dest_root / mapper.remap_dirname(proj.name)
+        wanted.add(target.name)
+        target.mkdir(parents=True, exist_ok=True)
+        seen: set[Path] = set()
+        for f in sorted(proj.rglob("*")):
+            out = target / f.relative_to(proj)
+            seen.add(out)
+            if f.is_dir():
+                out.mkdir(parents=True, exist_ok=True)
+                continue
+            if _is_current(f, out):
+                continue
+            tmp = out.with_name(f".{out.name}.claude-hop-tmp")
+            if f.suffix == ".jsonl":
+                remap_file(f, tmp, mapper)
+            else:
+                shutil.copy2(f, tmp)
+            os.replace(tmp, out)
+        for stale in sorted(target.rglob("*"), reverse=True):
+            if stale not in seen:
+                if stale.is_dir():
+                    shutil.rmtree(stale)
+                else:
+                    stale.unlink()
+
+    if only is None:
+        for leftover in dest_root.iterdir():
+            if leftover.is_dir() and leftover.name not in wanted:
+                shutil.rmtree(leftover)
+
+
+def _is_current(src: Path, out: Path) -> bool:
+    try:
+        s, o = src.stat(), out.stat()
+    except FileNotFoundError:
+        return False
+    return s.st_mtime_ns == o.st_mtime_ns and o.st_ctime_ns >= s.st_ctime_ns
 
 
 def remap_file(src: Path, out: Path, mapper: PathMapper) -> None:

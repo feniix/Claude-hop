@@ -13,12 +13,16 @@ Invariants enforced here, not in the CLI:
 from __future__ import annotations
 
 import difflib
+import fcntl
+import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +35,13 @@ from claude_hop.projects import (
     find_outside_home,
     git_warnings,
 )
-from claude_hop.remap import PathMapper, encode_path, remap_file, remap_tree
+from claude_hop.remap import (
+    PathMapper,
+    encode_path,
+    remap_file,
+    remap_tree,
+    sync_remapped_tree,
+)
 from claude_hop.transport import Transport
 
 _PULL_MARKER = ".claude-hop-pulled"
@@ -100,6 +110,29 @@ def summarize_changes(changes: list[str]) -> dict[str, ChangeSummary]:
         else:
             summary.updated += 1
     return per_project
+
+
+def pull_cache_dir(remote: Remote, local_home: Path) -> Path:
+    """Where pulls from ``remote`` keep the remote's sessions between runs.
+
+    Keyed by host and home as well as the name, so pointing a remote name
+    at another machine never reuses the old machine's copy.
+    """
+    base = os.environ.get("XDG_CACHE_HOME") or str(local_home / ".cache")
+    key = hashlib.sha256(f"{remote.host}\0{remote.home}".encode()).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", remote.name)
+    return Path(base) / "claude-hop" / "pull" / f"{safe}-{key}"
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Exclusive lock, so two pulls never update one cache at once."""
+    with open(path, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncError(f"another pull is using {path.parent}; wait for it to finish") from None
+        yield
 
 
 def _noop(_msg: str) -> None:
@@ -288,53 +321,70 @@ def pull(
     elif not transport.remote_projects_exists():
         raise SyncError(f"no sessions on the remote ({transport.remote_projects} is missing)")
     mapper = PathMapper.for_pull(local_home, target.home, mappings)
+    only = set(remote_names) if remote_names is not None else None
     backup: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="claude-hop-") as tmp:
-        raw = Path(tmp) / "raw"
-        staging = Path(tmp) / "projects"
-        raw.mkdir()
-        log("fetching remote sessions…")
-        if remote_names is None:
-            transport.rsync(transport.remote_projects_arg + "/", f"{raw}/")
-        else:
-            for name in remote_names:
-                target = raw / name
-                target.mkdir(parents=True, exist_ok=True)
-                transport.rsync(
-                    transport.remote_arg(f"{transport.remote_projects}/{name}") + "/",
-                    f"{target}/",
-                )
-        if not force:
-            outside = find_outside_home(raw, local_home, mapper)
-            if outside:
-                raise _outside_home_error(outside, target, local_home, pull=True)
-        log("remapping paths…")
-        remap_tree(raw, staging, mapper)
+    cache = pull_cache_dir(target, local_home)
+    cache.mkdir(parents=True, exist_ok=True)
+    with _locked(cache / ".lock"):
+        for leftover in cache.glob("tmp-*"):  # from an interrupted run
+            shutil.rmtree(leftover, ignore_errors=True)
+        with tempfile.TemporaryDirectory(prefix="tmp-", dir=cache) as tmp:
+            # raw and staging persist between runs, so each pull transfers and
+            # remaps only what changed on the remote since the last one.
+            raw = cache / "raw"
+            staging = cache / "projects"
+            raw.mkdir(exist_ok=True)
+            log(f"fetching remote sessions (cache: {cache})…")
+            if remote_names is None:
+                transport.rsync(transport.remote_projects_arg + "/", f"{raw}/", mirror=True)
+            else:
+                for name in remote_names:
+                    (raw / name).mkdir(parents=True, exist_ok=True)
+                    transport.rsync(
+                        transport.remote_arg(f"{transport.remote_projects}/{name}") + "/",
+                        f"{raw / name}/",
+                        mirror=True,
+                    )
+            if not force:
+                outside = find_outside_home(raw, local_home, mapper, only=only)
+                if outside:
+                    raise _outside_home_error(outside, target, local_home, pull=True)
+            log("remapping paths…")
+            sync_remapped_tree(raw, staging, mapper, only=only)
+            if only is not None:
+                # the cache holds every project ever pulled; merge only the
+                # selected ones, through a hardlinked view of just those (tmp is
+                # inside the cache, so on the same filesystem)
+                view = Path(tmp) / "projects"
+                for name in sorted(only):
+                    mapped = mapper.remap_dirname(name)
+                    shutil.copytree(staging / mapped, view / mapped, copy_function=os.link)
+                staging = view
 
-        marker = local_home / ".claude" / _PULL_MARKER
-        first_pull = not marker.exists()
-        if (
-            not dry_run
-            and first_pull
-            and dest.is_dir()
-            and any(dest.iterdir())
-            and confirm(f"First pull into existing sessions at {dest} — back them up first?")
-        ):
-            log("backing up local sessions…")
-            backup = _make_backup(dest, local_home)
+            marker = local_home / ".claude" / _PULL_MARKER
+            first_pull = not marker.exists()
+            if (
+                not dry_run
+                and first_pull
+                and dest.is_dir()
+                and any(dest.iterdir())
+                and confirm(f"First pull into existing sessions at {dest} — back them up first?")
+            ):
+                log("backing up local sessions…")
+                backup = _make_backup(dest, local_home)
 
-        if not dry_run:
-            dest.mkdir(parents=True, exist_ok=True)
-        log("merging into local sessions…")
-        changes = transport.rsync(f"{staging}/", f"{dest}/", dry_run=dry_run)
-        skipped: list[str] = []
-        if verbose and not dry_run:
-            skipped = _skipped_newer(transport, f"{staging}/", f"{dest}/")
-        if remote_names is None:
-            changes += _pull_extras(cfg, transport, local_home, mapper, Path(tmp), dry_run, log)
-        if not dry_run:
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.touch()
+            if not dry_run:
+                dest.mkdir(parents=True, exist_ok=True)
+            log("merging into local sessions…")
+            changes = transport.rsync(f"{staging}/", f"{dest}/", dry_run=dry_run)
+            skipped: list[str] = []
+            if verbose and not dry_run:
+                skipped = _skipped_newer(transport, f"{staging}/", f"{dest}/")
+            if remote_names is None:
+                changes += _pull_extras(cfg, transport, local_home, mapper, Path(tmp), dry_run, log)
+            if not dry_run:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
     return SyncReport(changes=changes, dry_run=dry_run, backup=backup, skipped=skipped)
 
 
