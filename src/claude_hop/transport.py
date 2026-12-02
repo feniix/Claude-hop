@@ -152,6 +152,7 @@ class Transport:
         dry_run: bool = False,
         newer_wins: bool = True,
         exclude_from: str | None = None,
+        checksum: bool = False,
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
@@ -160,13 +161,17 @@ class Transport:
         docstring for what is left out on purpose.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
         dry-run that surfaces files a real merge skipped. ``exclude_from``
-        names a file of extra exclude patterns.
+        names a file of extra exclude patterns. ``checksum`` compares
+        contents, not size and mtime, to find files that differ (``-u``
+        still keeps a newer destination file).
         """
         cmd = ["rsync", "-rlt", "--itemize-changes", "--exclude", "*.tmp"]
         if newer_wins:
             cmd.append("-u")
         if exclude_from:
             cmd.append(f"--exclude-from={exclude_from}")
+        if checksum:
+            cmd.append("-c")
         if dry_run:
             cmd.append("--dry-run")
         cmd += [src, dst]

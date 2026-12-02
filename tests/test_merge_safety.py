@@ -128,3 +128,42 @@ def test_type_conflicts_hidden_from_verbose_skipped(homes, not_running):
     report = sync.pull(local_cfg(remote), local_home=local, verbose=True)
     assert report.conflicts == [f"{mine.name}/node"]
     assert report.skipped == []
+
+
+def test_same_length_mapping_change_rewrites_old_paths(homes, not_running):
+    local, remote = homes
+    remote_proj = f"{remote}/src/app"
+    f = make_session(remote, "src/app")
+    cfg_a = local_cfg(remote, {f"{local}/oldxx": remote_proj})
+    cfg_b = local_cfg(remote, {f"{local}/newxx": remote_proj})  # same length
+
+    sync.pull(cfg_a, local_home=local)
+    old_file = local / ".claude" / "projects" / encode_path(f"{local}/oldxx") / "s1.jsonl"
+    new_file = local / ".claude" / "projects" / encode_path(f"{local}/newxx") / "s1.jsonl"
+    assert f'"{local}/oldxx"' in old_file.read_text(encoding="utf-8")
+
+    # the project dir is renamed too, so plant the old content where it now lands
+    new_file.parent.mkdir(parents=True)
+    new_file.write_bytes(old_file.read_bytes())
+    st = f.stat()
+    os.utime(new_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    report = sync.pull(cfg_b, local_home=local)
+    assert f'"{local}/newxx"' in new_file.read_text(encoding="utf-8")
+    assert report.total_files == 1
+
+    # settled: the next pull compares by size and mtime again
+    assert sync.pull(cfg_b, local_home=local).total_files == 0
+
+
+def test_selected_pull_does_not_settle_a_mapping_change(homes, not_running):
+    local, remote = homes
+    make_session(remote, "work/webshop")
+    sync.pull(local_cfg(remote), local_home=local)
+    key = f":{remote}"
+    record = local / ".claude" / ".claude-hop-mappings.json"
+    before = record.read_text(encoding="utf-8")
+    cfg_b = local_cfg(remote, {f"{local}/elsewhere": f"{remote}/nowhere"})
+    sync.pull(cfg_b, local_home=local, projects=[f"{local}/work/webshop"])
+    assert record.read_text(encoding="utf-8") == before
+    assert key in before

@@ -17,6 +17,8 @@ from __future__ import annotations
 import contextlib
 import difflib
 import fcntl
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -40,6 +42,7 @@ from claude_hop.transport import Transport
 
 _PULL_MARKER = ".claude-hop-pulled"
 _PULL_LOCK = ".claude-hop-pull.lock"
+_PULL_MAPPINGS = ".claude-hop-mappings.json"
 
 RUNNING_MSG = (
     "Claude Code appears to be running — it flushes sessions to disk on exit, "
@@ -215,6 +218,42 @@ def _store_lock(local_home: Path) -> Iterator[None]:
         yield
 
 
+def _mapping_fingerprint(mapper: PathMapper) -> str:
+    return hashlib.sha256(json.dumps(mapper.pairs).encode()).hexdigest()
+
+
+def _mapping_record(local_home: Path) -> Path:
+    return local_home / ".claude" / _PULL_MAPPINGS
+
+
+def _mappings_changed(local_home: Path, key: str, fingerprint: str) -> bool:
+    """True when the last full pull from ``key`` used other mappings.
+
+    A remapped file keeps its size and mtime, so after a same-length
+    mapping change ``rsync -u`` would see nothing to update. Unknown (no
+    record yet) counts as unchanged."""
+    try:
+        seen = json.loads(_mapping_record(local_home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    old = seen.get(key) if isinstance(seen, dict) else None
+    return isinstance(old, str) and old != fingerprint
+
+
+def _record_mappings(local_home: Path, key: str, fingerprint: str) -> None:
+    path = _mapping_record(local_home)
+    try:
+        seen = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    seen[key] = fingerprint
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(seen, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def _projects_dir(local_home: Path) -> Path:
     return local_home / ".claude" / "projects"
 
@@ -366,11 +405,11 @@ def pull(
             transport.rsync(transport.remote_projects_arg + "/", f"{raw}/")
         else:
             for name in remote_names:
-                target = raw / name
-                target.mkdir(parents=True, exist_ok=True)
+                project = raw / name
+                project.mkdir(parents=True, exist_ok=True)
                 transport.rsync(
                     transport.remote_arg(f"{transport.remote_projects}/{name}") + "/",
-                    f"{target}/",
+                    f"{project}/",
                 )
         if not force:
             outside = find_outside_home(raw, local_home, mapper)
@@ -398,9 +437,18 @@ def pull(
             dest.mkdir(parents=True, exist_ok=True)
         conflicts = _type_conflicts(staging, dest)
         excludes = _exclude_file(conflicts, Path(tmp))
+        mapping_key = f"{target.host}:{target.home}"
+        fingerprint = _mapping_fingerprint(mapper)
+        recheck = _mappings_changed(local_home, mapping_key, fingerprint)
+        if recheck:
+            log("mappings changed since the last pull — comparing contents…")
         log("merging into local sessions…")
         changes = transport.rsync(
-            f"{staging}/", f"{dest}/", dry_run=dry_run, exclude_from=excludes
+            f"{staging}/",
+            f"{dest}/",
+            dry_run=dry_run,
+            exclude_from=excludes,
+            checksum=recheck,
         )
         skipped: list[str] = []
         if verbose and not dry_run:
@@ -410,6 +458,8 @@ def pull(
         if not dry_run:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch()
+            if remote_names is None:  # a selection doesn't settle the other projects
+                _record_mappings(local_home, mapping_key, fingerprint)
     return SyncReport(
         changes=changes, dry_run=dry_run, backup=backup, skipped=skipped, conflicts=conflicts
     )
