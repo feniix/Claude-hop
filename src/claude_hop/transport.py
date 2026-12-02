@@ -5,7 +5,10 @@ this machine, and rsync runs purely locally. Integration tests use this;
 it also works for syncing to a mounted disk.
 
 Safety: rsync always runs with ``-u`` (newer file wins) and never with
-``--delete`` — a sync can only add or update, never remove.
+``--delete`` — a sync can only add or update, never remove. It runs with
+``-rlt`` rather than ``-a``: no devices or special files (a FIFO would hang
+the remap), and no permissions, so a merge never changes the mode of an
+existing file or directory (new ones get the source mode minus the umask).
 """
 
 from __future__ import annotations
@@ -147,10 +150,12 @@ class Transport:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
         ``-u`` keeps whichever file is newer; nothing is ever deleted.
+        ``-rlt``: recursive, symlinks as symlinks, mtimes; see the module
+        docstring for what is left out on purpose.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
         dry-run that surfaces files a real merge skipped.
         """
-        cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
+        cmd = ["rsync", "-rlt", "--itemize-changes", "--exclude", "*.tmp"]
         if newer_wins:
             cmd.append("-u")
         if dry_run:
