@@ -7,6 +7,7 @@ broken config fails its own check and the remote checks are skipped.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import shutil
@@ -63,6 +64,8 @@ def run_checks(
     _check_other_stores(checks, local_home)
     _check_claude_running(checks)
     _check_stale_temp_dirs(checks)
+    if cfg is not None:
+        _check_pull_cache(checks, cfg, local_home)
     return checks
 
 
@@ -302,6 +305,31 @@ def _check_claude_running(checks: list[Check]) -> None:
         )
     else:
         checks.append(Check("claude code", OK, "not running"))
+
+
+def _check_pull_cache(checks: list[Check], cfg: Config, local_home: Path) -> None:
+    root = sync.pull_cache_root(local_home)
+    if not root.is_dir():
+        return
+    size = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            # a running pull adds and removes temp files as we walk
+            with contextlib.suppress(OSError):
+                size += os.lstat(os.path.join(dirpath, name)).st_size
+    unused = sync.unused_pull_caches(cfg, local_home)
+    detail = f"{size / 2**30:.1f} GB in {root}"
+    if unused:
+        checks.append(
+            Check(
+                "pull cache",
+                WARN,
+                f"{detail}; {len(unused)} no configured remote uses "
+                f"(e.g. {unused[0]}) — safe to delete",
+            )
+        )
+    else:
+        checks.append(Check("pull cache", OK, detail))
 
 
 def _check_stale_temp_dirs(checks: list[Check]) -> None:

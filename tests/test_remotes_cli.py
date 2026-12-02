@@ -4,6 +4,7 @@ import pytest
 from typer.testing import CliRunner
 
 from claude_hop import config as config_mod
+from claude_hop import sync as sync_mod
 from claude_hop.cli import app
 from claude_hop.config import Config, Remote
 
@@ -125,6 +126,34 @@ def test_remove_with_yes(cfg_env):
     result = runner.invoke(app, ["remotes", "remove", "pad", "--yes"])
     assert result.exit_code == 0, result.output
     assert list(config_mod.load(cfg_path).remotes) == ["mac"]
+
+
+def test_remove_deletes_only_unused_pull_caches(cfg_env):
+    write, cfg_path, tmp_path = cfg_env
+    mac, pad = homes_for(tmp_path, "mac", "pad")
+    write({"mac": mac, "pad": pad})
+    home = tmp_path / "isolated-home"
+    caches = {
+        name: sync_mod.pull_cache_dir(r, home)
+        for name, r in config_mod.load(cfg_path).remotes.items()
+    }
+    for cache in caches.values():
+        cache.mkdir(parents=True)
+    result = runner.invoke(app, ["remotes", "remove", "pad", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert not caches["pad"].exists()
+    assert caches["mac"].exists()
+
+
+def test_rename_keeps_pull_cache(cfg_env):
+    write, cfg_path, tmp_path = cfg_env
+    (mac,) = homes_for(tmp_path, "mac")
+    write({"mac": mac})
+    home = tmp_path / "isolated-home"
+    before = sync_mod.pull_cache_dir(config_mod.load(cfg_path).remotes["mac"], home)
+    runner.invoke(app, ["remotes", "rename", "mac", "laptop"])
+    after = sync_mod.pull_cache_dir(config_mod.load(cfg_path).remotes["laptop"], home)
+    assert before == after
 
 
 def test_remove_declined_leaves_config(cfg_env):

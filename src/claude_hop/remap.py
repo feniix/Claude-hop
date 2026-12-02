@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -158,6 +159,11 @@ def remap_tree(
                 shutil.copy2(f, out)
 
 
+# Bump whenever remap_text/remap_dirname/remap_file would produce different
+# output for the same input: every cached remapped copy is then redone.
+REMAP_FORMAT = 1
+
+
 def sync_remapped_tree(
     src_root: Path,
     dest_root: Path,
@@ -170,57 +176,102 @@ def sync_remapped_tree(
     ``remap_tree`` rebuilds everything; this is its incremental form for a
     staging dir that outlives one run. A file is redone when its remapped
     copy is missing, carries a different mtime, or is older (by ctime) than
-    a rewrite of its source — rsync replacing a file bumps its ctime even
+    a rewrite of its source: rsync replacing a file bumps its ctime even
     when it keeps the mtime. Files and project dirs that disappeared from
-    ``src_root`` are dropped (only for the projects ``only`` names, when
-    given). A different set of mappings invalidates the whole mirror; they
-    are recorded beside ``dest_root``, not in it, which is merged as is.
+    ``src_root`` are dropped (only within the projects ``only`` names, when
+    given). Different mappings or a new ``REMAP_FORMAT`` invalidate the
+    whole mirror; both are recorded beside ``dest_root``, not in it, since
+    it is merged as is.
+
+    When several source projects remap to the same directory, the last one
+    in sorted order wins for a file both have, as with ``remap_tree``; files
+    only one of them has are all kept. On a case-insensitive filesystem,
+    names that differ only in case count as the same.
     """
     stamp = dest_root.with_name(dest_root.name + ".mapper")
-    fingerprint = json.dumps(mapper.pairs)
+    fingerprint = json.dumps({"format": REMAP_FORMAT, "pairs": mapper.pairs})
     if dest_root.exists() and (not stamp.is_file() or stamp.read_text() != fingerprint):
         shutil.rmtree(dest_root)
     dest_root.mkdir(parents=True, exist_ok=True)
     stamp.write_text(fingerprint)
+    fold = case_insensitive(dest_root.parent)  # probe outside the merged tree
+    for stray in dest_root.iterdir():
+        if not stray.is_dir() or stray.is_symlink():
+            stray.unlink()  # only project dirs belong at the top: it is merged as is
 
-    wanted: set[str] = set()
-    for proj in sorted(p for p in src_root.iterdir() if p.is_dir()):
+    def key(path: Path) -> str:
+        rel = str(path.relative_to(dest_root))
+        return rel.lower() if fold else rel
+
+    # Plan every output first, so a project that shares its target dir with
+    # another can't treat the other's files as stale.
+    plan: dict[str, tuple[Path, Path]] = {}  # key -> (source, output)
+    targets: dict[str, Path] = {}
+    for proj in sorted(p for p in src_root.iterdir() if p.is_dir() and not p.is_symlink()):
         if only is not None and proj.name not in only:
             continue
         target = dest_root / mapper.remap_dirname(proj.name)
-        wanted.add(target.name)
-        target.mkdir(parents=True, exist_ok=True)
-        seen: set[Path] = set()
+        target = targets.setdefault(key(target), target)
+        target.mkdir(exist_ok=True)
+        blocked: list[str] = []  # dirs whose path another project's file holds
         for f in sorted(proj.rglob("*")):
+            if f.is_symlink():
+                continue  # sessions hold none; a remote link means nothing here
             out = target / f.relative_to(proj)
-            seen.add(out)
-            if f.is_dir():
-                out.mkdir(parents=True, exist_ok=True)
+            k = key(out)
+            if any(k.startswith(b + "/") for b in blocked):
                 continue
-            if _is_current(f, out):
+            if k in plan and plan[k][0].is_dir() != f.is_dir():
+                # a file and a dir at one path, from two projects: the first wins
+                if f.is_dir():
+                    blocked.append(k)
                 continue
-            tmp = out.with_name(f".{out.name}.claude-hop-tmp")
-            if f.suffix == ".jsonl":
-                remap_file(f, tmp, mapper)
-            else:
-                shutil.copy2(f, tmp)
-            os.replace(tmp, out)
+            plan[k] = (f, out)
+
+    for _k, (f, out) in sorted(plan.items()):
+        if f.is_dir():
+            if out.exists() and not out.is_dir():
+                out.unlink()
+            out.mkdir(parents=True, exist_ok=True)
+            continue
+        if out.is_dir() and not out.is_symlink():
+            shutil.rmtree(out)
+        if _is_current(f, out):
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f".{out.name}.claude-hop-tmp")
+        if f.suffix == ".jsonl":
+            remap_file(f, tmp, mapper)
+        else:
+            shutil.copy2(f, tmp)
+        os.replace(tmp, out)
+
+    for target in targets.values():
         for stale in sorted(target.rglob("*"), reverse=True):
-            if stale not in seen:
-                if stale.is_dir():
+            if key(stale) not in plan:
+                if stale.is_dir() and not stale.is_symlink():
                     shutil.rmtree(stale)
                 else:
                     stale.unlink()
-
     if only is None:
         for leftover in dest_root.iterdir():
-            if leftover.is_dir() and leftover.name not in wanted:
+            if key(leftover) not in targets:
                 shutil.rmtree(leftover)
+
+
+def case_insensitive(directory: Path) -> bool:
+    """Whether names in ``directory`` that differ only in case collide."""
+    fd, probe = tempfile.mkstemp(prefix=".Case-Probe-", dir=directory)
+    os.close(fd)
+    try:
+        return os.path.exists(os.path.join(directory, os.path.basename(probe).swapcase()))
+    finally:
+        os.unlink(probe)
 
 
 def _is_current(src: Path, out: Path) -> bool:
     try:
-        s, o = src.stat(), out.stat()
+        s, o = src.stat(follow_symlinks=False), out.stat(follow_symlinks=False)
     except FileNotFoundError:
         return False
     return s.st_mtime_ns == o.st_mtime_ns and o.st_ctime_ns >= s.st_ctime_ns

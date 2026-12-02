@@ -802,6 +802,8 @@ def remove(
     del cfg.remotes[name]
     config_mod.save(cfg, _config_path())
     console.print(f"[green]✓[/green] removed {name!r}")
+    for cache in sync_mod.remove_unused_pull_caches(cfg, _local_home()):
+        console.print(f"[dim]deleted its pull cache {cache}[/dim]")
     if not cfg.remotes:
         console.print(
             "[yellow]⚠ no remotes left — push/pull won't work until you add one[/yellow]"

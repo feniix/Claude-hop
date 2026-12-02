@@ -10,9 +10,11 @@ Safety: rsync always runs with ``-u`` (newer file wins) and never with
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -118,6 +120,15 @@ class Transport:
     def remote_arg(self, path: str) -> str:
         return self._remote_arg(path)
 
+    def list_remote_dir(self, path: str) -> list[str]:
+        """Names of the entries directly inside a remote directory."""
+        if not self.host:
+            return sorted(os.listdir(path))
+        r = self.run_ssh(f"ls -A1 {shlex.quote(path)}")
+        if r.returncode != 0:
+            raise TransportError(f"could not list {path} on {self.host}: {r.stderr.strip()}")
+        return [line for line in r.stdout.splitlines() if line]
+
     def remote_exists(self, path: str) -> bool:
         if not self.host:
             return Path(path).exists()
@@ -149,6 +160,7 @@ class Transport:
         dry_run: bool = False,
         newer_wins: bool = True,
         mirror: bool = False,
+        excludes: Sequence[str] = (),
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
@@ -157,9 +169,12 @@ class Transport:
         dry-run that surfaces files a real merge skipped.
         ``mirror=True`` makes dst an exact copy of src (``--delete``, no
         ``-u``). It is only for claude-hop's own pull cache, never a
-        session directory.
+        session directory. ``excludes`` are extra rsync exclude patterns
+        (which also protect matching files in dst from ``--delete``).
         """
         cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
+        for pattern in excludes:
+            cmd += ["--exclude", pattern]
         if mirror:
             cmd.append("--delete")
         elif newer_wins:

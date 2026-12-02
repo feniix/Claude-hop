@@ -250,3 +250,22 @@ def test_stale_temp_dirs_warn(homes, tmp_path, quiet_env):
     checks = by_name(doctor.run_checks(write_cfg(tmp_path, remote), local))
     assert checks["temp dirs"].status == doctor.WARN
     assert "claude-hop-abc123" in checks["temp dirs"].detail
+
+
+def test_pull_cache_reported_and_unused_ones_flagged(homes, tmp_path, quiet_env):
+    local, remote = homes
+    cfg_path = write_cfg(tmp_path, remote)
+    checks = by_name(doctor.run_checks(cfg_path, local))
+    assert "pull cache" not in checks  # nothing pulled yet
+
+    used = sync.pull_cache_dir(local_cfg(remote).remotes["default"], local)
+    used.mkdir(parents=True)
+    (used / "f").write_bytes(b"x" * 1024)
+    checks = by_name(doctor.run_checks(cfg_path, local))
+    assert checks["pull cache"].status == doctor.OK
+
+    unused = sync.pull_cache_root(local) / "gone-123456789abc"
+    unused.mkdir()
+    checks = by_name(doctor.run_checks(cfg_path, local))
+    assert checks["pull cache"].status == doctor.WARN
+    assert str(unused) in checks["pull cache"].detail

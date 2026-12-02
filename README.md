@@ -72,7 +72,7 @@ then pull reproduces your files byte for byte.
 | `claude-hop diff [REMOTE]` | What would sync, in both directions, without writing anything. |
 | `claude-hop push [REMOTE]` | Send local sessions to a remote machine. `--all` pushes to every remote. |
 | `claude-hop pull [REMOTE]` | Fetch a remote's sessions and merge them in. `--all` pulls from every remote. |
-| `claude-hop doctor [REMOTE]` | Environment checks: SSH, rsync versions, config, running Claude Code, stale staging dirs. Checks every remote by default. |
+| `claude-hop doctor [REMOTE]` | Environment checks: SSH, rsync versions, config, running Claude Code, stale staging dirs, pull cache size. Checks every remote by default. |
 | `claude-hop remotes` | List configured remotes (`--check` probes them over SSH). |
 | `claude-hop remotes add/remove/rename` | Manage remotes; `add` runs the same wizard as init. |
 | `claude-hop remotes migrate` | Upgrade an old single-remote config to the multi-remote format (backs up the original first). |
@@ -123,9 +123,10 @@ extras (history/agents/skills) are skipped.
 - **Merge, never clobber.** rsync runs with `-u` (newer file wins) and never
   with `--delete` — a sync can only add or update sessions, never remove.
 - **Staging, not in-place.** Remapping happens in a staging dir (a temp dir
-  for push; for pull, a per-remote cache under `~/.cache/claude-hop/` that
-  makes the next pull incremental); `~/.claude/projects/` is only ever
-  touched by the merge itself.
+  for push; for pull, a private per-remote cache under `~/.cache/claude-hop/`
+  that makes the next pull incremental, at about twice the remote's session
+  store in disk space); `~/.claude/projects/` is only ever touched by the
+  merge itself.
 - **Refuses to run alongside Claude Code.** Sessions are flushed to disk on
   exit, so syncing mid-session would miss your latest work. Override with
   `--force` if you know what you're doing.

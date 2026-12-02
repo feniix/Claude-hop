@@ -9,14 +9,27 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Faster pulls
 
 - `pull` keeps the remote's sessions, and their remapped copies, in a cache
-  (`$XDG_CACHE_HOME/claude-hop/pull/<remote>-<hash>/`, default
-  `~/.cache/...`) instead of a fresh temp dir. Each pull now transfers and
-  rewrites only what changed on the remote since the last one; before, every
-  pull (including `--dry-run`) copied and rewrote the remote's whole session
-  store. The cache mirrors the remote (removed files leave it), and the merge
+  (`$XDG_CACHE_HOME/claude-hop/pull/<host>-<hash>/`, default `~/.cache/...`)
+  instead of a fresh temp dir. Each pull now transfers and rewrites only what
+  changed on the remote since the last one; before, every pull (including
+  `--dry-run`) copied and rewrote the remote's whole session store. The merge
   into `~/.claude/projects` is unchanged: newer wins, nothing is deleted.
+- The cache mirrors the remote (files removed there leave it). It is keyed
+  by host and home, so renaming a remote keeps it; it is rebuilt when the
+  mappings or claude-hop's remap format change. `--dry-run` fills it too, so
+  the real pull that follows is fast.
+- It takes about twice the remote's session store on disk (the copy as
+  fetched, which rsync diffs against, and the remapped copy). It is private
+  (`0700`), tagged with `CACHEDIR.TAG`, and excluded from Time Machine;
+  `remotes remove` deletes a cache no remaining remote uses, and `doctor`
+  reports its size and any cache no remote uses.
 - A pull that finds another pull using the same cache stops with an error
   instead of racing it.
+- On a case-insensitive cache (macOS by default), remote project dirs whose
+  names differ only in case are merged into one, as before, instead of being
+  mirrored over each other.
+- Symlinks in the remote's project dirs are no longer followed or copied on
+  pull (sessions contain none; a link would point at a remote path).
 
 ### Fixed
 
