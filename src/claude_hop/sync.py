@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -52,9 +52,10 @@ from claude_hop.remap import (
     encode_path,
     remap_file,
     remap_tree,
+    staging_outdated,
     sync_remapped_tree,
 )
-from claude_hop.transport import Transport
+from claude_hop.transport import Transport, local_rsync_version
 
 _PULL_MARKER = ".claude-hop-pulled"
 
@@ -99,6 +100,10 @@ class SyncReport:
     conflicts: list[str] = field(default_factory=list)
     # same mtime as the remote's but different content (remapped with old mappings)
     stale: list[str] = field(default_factory=list)
+    # local files more than one remote project provides, with different contents
+    collisions: list[str] = field(default_factory=list)
+    # remote paths not pulled: they differ from a sibling only in case
+    unrepresentable: list[str] = field(default_factory=list)
     cache: Path | None = None  # the pull cache a dry run updated
     summary: dict[str, ChangeSummary] = field(init=False)
 
@@ -189,17 +194,28 @@ _CACHEDIR_TAG = (
 )
 
 
-def _prepare_cache(cache: Path) -> str | None:
+def _prepare_cache(cache: Path, sessions: Path) -> str | None:
     """Create ``cache`` inside a private (0700) claude-hop cache dir that
     backup tools skip: it holds copies of session transcripts. Returns a
-    warning when Time Machine could not be told to skip it."""
+    warning when Time Machine could not be told to skip it.
+
+    The dirs claude-hop owns there must be real dirs, and the cache must not
+    overlap the session store: the cache is mirrored with ``--delete``."""
     top = cache.parent.parent  # .../claude-hop
+    for managed in (top, cache.parent, cache):
+        if managed.is_symlink():
+            raise SyncError(f"{managed} is a symlink; remove it so claude-hop can make its cache")
+    real_cache = cache.parent.resolve() / cache.name
+    real_sessions = sessions.resolve()
+    if real_cache.is_relative_to(real_sessions) or real_sessions.is_relative_to(real_cache):
+        raise SyncError(f"the pull cache {cache} overlaps the session store {sessions}")
     top.mkdir(parents=True, exist_ok=True)
     os.chmod(top, 0o700)
     tag = top / "CACHEDIR.TAG"
     if not tag.exists():
         tag.write_text(_CACHEDIR_TAG)
-    cache.mkdir(parents=True, exist_ok=True)
+    cache.parent.mkdir(exist_ok=True)
+    cache.mkdir(exist_ok=True)
     if sys.platform != "darwin":
         return None
     # Time Machine ignores CACHEDIR.TAG. This is what `tmutil addexclusion`
@@ -227,6 +243,32 @@ def _case_clashes(names: Iterable[str]) -> set[str]:
     return {n for group in groups.values() if len(group) > 1 for n in group}
 
 
+def _nested_clashes(tree: Iterable[str]) -> dict[str, list[str]]:
+    """Per project, the paths inside it (relative to it) whose names differ
+    from a sibling's only in case: a case-insensitive filesystem can't hold
+    both, so neither is pulled."""
+    groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for path in tree:
+        project, _, rel = path.partition("/")
+        if rel:
+            groups.setdefault((project, rel.lower()), []).append((project, rel))
+    clashing: dict[str, list[str]] = {}
+    for group in groups.values():
+        if len(group) > 1:
+            for project, rel in group:
+                clashing.setdefault(project, []).append(rel)
+    return {p: _outermost(sorted(rels)) for p, rels in clashing.items()}
+
+
+def _outermost(paths: list[str]) -> list[str]:
+    """``paths`` without those inside another one (sorted input)."""
+    kept: list[str] = []
+    for path in paths:
+        if not any(path.startswith(k + "/") for k in kept):
+            kept.append(path)
+    return kept
+
+
 def _real_dir(path: Path) -> None:
     """Make ``path`` a real directory: anything else there (a file, or a
     symlink that could lead a mirror outside the cache) is removed first."""
@@ -252,6 +294,35 @@ def _remove(path: Path) -> None:
         path.unlink()
 
 
+def _remove_inside(root: Path, rel: str) -> None:
+    """Remove ``root/rel`` unless a component on the way is not a real
+    directory (it would lead out of ``root``)."""
+    parts = rel.split("/")
+    d = root
+    for part in parts[:-1]:
+        d = d / part
+        try:
+            if not stat.S_ISDIR(os.lstat(d).st_mode):
+                return
+        except FileNotFoundError:
+            return
+    _remove(d / parts[-1])
+
+
+def _own_tree(root: Path) -> None:
+    """Make every dir in ``root`` writable and every file readable by its
+    owner. rsync copies the remote's modes, and openrsync (macOS's rsync)
+    ignores ``--chmod``: a read-only remote dir would wedge the cache."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in [".", *dirnames, *filenames]:
+            path = os.path.join(dirpath, name)
+            st = os.lstat(path)
+            need = 0o700 if stat.S_ISDIR(st.st_mode) else 0o600
+            if stat.S_ISLNK(st.st_mode) or st.st_mode & need == need:
+                continue
+            os.chmod(path, stat.S_IMODE(st.st_mode) | need)
+
+
 def _check_project_name(name: str) -> None:
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise SyncError(f"not a project directory name: {name!r}")
@@ -265,7 +336,7 @@ def _cased_slot(cased: Path, name: str) -> Path:
 
 def _cased_entries(cased: Path) -> Iterator[tuple[Path, str | None]]:
     """Each slot in ``cased`` and the project it holds (None if broken)."""
-    if not cased.is_dir():
+    if not cased.is_dir() or cased.is_symlink():
         return
     for slot in cased.iterdir():
         inner = os.listdir(slot) if slot.is_dir() and not slot.is_symlink() else []
@@ -275,37 +346,54 @@ def _cased_entries(cased: Path) -> Iterator[tuple[Path, str | None]]:
         yield slot, name
 
 
-def _fetch(
-    transport: Transport, cache: Path, names: list[str] | None, *, verify: bool = False
-) -> dict[str, Path]:
-    """Mirror the remote's projects (or just ``names``) into ``cache``;
-    returns every cached project: its remote dir name -> its local dir.
+@dataclass
+class _Fetched:
+    projects: dict[str, Path]  # every cached project: remote dir name -> local dir
+    unrepresentable: list[str]  # remote paths left out: they differ only in case
 
-    Projects live in ``raw/<name>``. On a case-insensitive cache, remote
-    dirs whose names differ only in case can't share ``raw``: each goes in
-    its own ``raw-cased/<hash of name>/<name>``, so each stays an exact
-    mirror and keeps its own name for remapping. Clashes are found from the remote's
-    full listing, even when only some projects are pulled. ``verify``
-    compares contents instead of size and mtime.
+
+def _fetch(
+    transport: Transport,
+    cache: Path,
+    names: list[str] | None,
+    *,
+    tree: list[str] | None,
+    verify: bool = False,
+    ns_times: bool = False,
+) -> _Fetched:
+    """Mirror the remote's projects (or just ``names``) into ``cache``.
+
+    Projects live in ``raw/<name>``. ``tree`` is the remote's full listing,
+    given when the cache or the session store is case-insensitive. Then
+    remote dirs whose names differ only in case each go in their own
+    ``raw-cased/<hash of name>/<name>``, so each stays an exact mirror and
+    keeps its own name for remapping; and paths inside a project that differ
+    from a sibling only in case are left out (and reported), since neither
+    filesystem could hold both. ``verify`` compares contents instead of size
+    and mtime; ``ns_times`` compares mtimes to the nanosecond.
     """
     raw, cased = cache / "raw", cache / "raw-cased"
     _real_dir(raw)
-    listing: list[str] = []
-    if case_insensitive(cache):
-        listing = transport.list_remote_dir(transport.remote_projects)
-    clashes = _case_clashes(listing)
+    _own_tree(raw)
+    top = sorted({p.split("/", 1)[0] for p in tree}) if tree is not None else []
+    clashes = _case_clashes(top)
+    nested = _nested_clashes(tree) if tree is not None else {}
     on_disk = {e.lower(): e for e in os.listdir(raw)}
-    for name in listing:  # a dir renamed only in case on the remote
+    for name in top:  # a dir renamed only in case on the remote
         old = on_disk.get(name.lower())
         if name not in clashes and old is not None and old != name:
             os.rename(raw / old, raw / name)
+    opts = {"mirror": True, "checksum": verify, "ns_times": ns_times}
     if names is None:
+        excludes = [f"/{_rsync_literal(n)}" for n in sorted(clashes)]
+        excludes += [
+            f"/{_rsync_literal(f'{p}/{rel}')}"
+            for p, rels in sorted(nested.items())
+            if p not in clashes
+            for rel in rels
+        ]
         transport.rsync(
-            transport.remote_projects_arg + "/",
-            f"{raw}/",
-            mirror=True,
-            checksum=verify,
-            excludes=[f"/{_rsync_literal(n)}" for n in sorted(clashes)],
+            transport.remote_projects_arg + "/", f"{raw}/", excludes=excludes, **opts
         )
         fetch = sorted(clashes)
 
@@ -330,13 +418,24 @@ def _fetch(
         else:
             target = raw / name
         _real_dir(target)
+        _own_tree(target)
         transport.rsync(
             transport.remote_arg(f"{transport.remote_projects}/{name}") + "/",
             f"{target}/",
-            mirror=True,
-            checksum=verify,
+            excludes=[f"/{_rsync_literal(rel)}" for rel in nested.get(name, [])],
+            **opts,
         )
-    return _cached_projects(cache)
+    projects = _cached_projects(cache)
+    unrepresentable = []
+    for project, rels in sorted(nested.items()):
+        if project in projects:
+            for rel in rels:  # cached before the clash appeared
+                _remove_inside(projects[project], rel)
+            unrepresentable += [f"{project}/{rel}" for rel in rels]
+    _own_tree(raw)
+    if cased.is_dir():
+        _own_tree(cased)
+    return _Fetched(projects, unrepresentable)
 
 
 def _cached_projects(cache: Path) -> dict[str, Path]:
@@ -359,32 +458,77 @@ def _rsync_literal(path: str) -> str:
     return path
 
 
-def _type_conflicts(staging: Path, dest: Path, parts: Sequence[str]) -> list[str]:
-    """Paths (relative to ``dest``) where merging ``staging`` would replace
-    a file with a dir or the reverse, or write through a symlink: rsync
-    does either without ``--delete``, losing the local copy."""
-    found: list[str] = []
+@dataclass
+class _MergePlan:
+    paths: list[str]  # to hand rsync, relative to the session store
+    conflicts: list[str]  # a file on one side, a dir or a link on the other
+    newer: list[str]  # the local copy is newer, to the nanosecond
 
-    def visit(rel: str) -> None:
-        try:
-            st = os.lstat(dest / rel)
-        except FileNotFoundError:
-            return  # nothing local there, nor below it
-        staged_dir = (staging / rel).is_dir()
-        if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode) != staged_dir:
-            found.append(rel)
-            return
-        if staged_dir:
-            for child in sorted(os.listdir(staging / rel)):
-                visit(f"{rel}/{child}")
 
-    for part in parts:
-        if part:
-            visit(part[:-1])
+def _merge_plan(staging: Path, dest: Path, entries: Mapping[str, bool]) -> _MergePlan:
+    """Decide what the merge may write. rsync without ``--delete`` still
+    replaces a file with a dir (or the reverse) and writes through a
+    symlink, losing the local copy, so such paths are left out. And
+    ``rsync -u`` compares mtimes to the second at best: a local file newer
+    by a fraction of a second would be overwritten, so those are left out
+    here, comparing nanoseconds.
+
+    ``entries`` maps each staged path (relative to ``staging``) to whether
+    it is a dir."""
+    states: dict[str, str] = {}
+
+    def local(rel: str) -> str:  # missing | dir | file | other | blocked
+        if rel not in states:
+            parent = rel.rpartition("/")[0]
+            above = local(parent) if parent else "dir"
+            if above == "missing":
+                states[rel] = "missing"
+            elif above != "dir":
+                states[rel] = "blocked"
+            else:
+                try:
+                    mode = os.lstat(dest / rel).st_mode
+                except FileNotFoundError:
+                    states[rel] = "missing"
+                else:
+                    states[rel] = (
+                        "dir" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
+                    )
+        return states[rel]
+
+    plan = _MergePlan([], [], [])
+    conflicts: set[str] = set()
+    for rel in sorted(entries):
+        is_dir = entries[rel]
+        state = local(rel)
+        if state == "blocked":
+            parts = rel.split("/")
+            for i in range(1, len(parts)):  # report the ancestor in the way
+                ancestor = "/".join(parts[:i])
+                if local(ancestor) not in ("dir", "missing"):
+                    conflicts.add(ancestor)
+                    break
+            continue
+        if state == "missing":
+            plan.paths.append(rel)
+        elif is_dir:
+            if state == "dir":
+                plan.paths.append(rel)
+            else:
+                conflicts.add(rel)
+        elif state != "file":
+            conflicts.add(rel)
+        elif os.lstat(dest / rel).st_mtime_ns > os.lstat(staging / rel).st_mtime_ns:
+            plan.newer.append(rel)
         else:
-            for child in sorted(os.listdir(staging)):
-                visit(child)
-    return found
+            plan.paths.append(rel)
+    plan.conflicts = sorted(conflicts)
+    return plan
+
+
+def _write_list(path: Path, paths: Iterable[str]) -> Path:
+    path.write_bytes(b"".join(os.fsencode(p) + b"\0" for p in paths))
+    return path
 
 
 @contextmanager
@@ -392,7 +536,10 @@ def _locked(path: Path, busy: str) -> Iterator[int]:
     """Exclusive lock held for the block; yields its descriptor, which
     child processes can inherit to hold the lock too. ``busy`` is the
     error when another process holds it."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        raise SyncError(f"could not open the lock {path}: {e}") from None
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -594,13 +741,16 @@ def pull(
         )
         for n in remote_names:
             _check_project_name(n)
+        # a symlinked project would be followed: its target's sessions aren't its own
         missing = [
             n
             for n in remote_names
-            if not transport.remote_exists(f"{transport.remote_projects}/{n}")
+            if not transport.is_real_dir(f"{transport.remote_projects}/{n}")
         ]
         if missing:
-            raise SyncError("not found on the remote: " + ", ".join(missing))
+            raise SyncError(
+                "not found on the remote (or not a directory): " + ", ".join(missing)
+            )
     elif not transport.remote_projects_exists():
         raise SyncError(f"no sessions on the remote ({transport.remote_projects} is missing)")
     mapper = PathMapper.for_pull(local_home, target.home, mappings)
@@ -616,25 +766,35 @@ def pull(
             )))
         persistent = not (dry_run and not (cache / "raw").is_dir())
         if persistent:
-            warning = _prepare_cache(cache)
+            warning = _prepare_cache(cache, dest)
             if warning:
                 log(warning)
             locks.append(stack.enter_context(_locked(
                 _cache_lock(cache), f"another pull is using {cache}; wait for it to finish"
             )))
             for leftover in cache.glob("tmp-*"):  # from an interrupted run
-                shutil.rmtree(leftover, ignore_errors=True)
+                _remove(leftover)
         else:  # a dry run leaves no copy of the remote's sessions behind
             cache = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="claude-hop-")))
         # an rsync outliving a killed pull keeps holding the locks
         transport = dataclasses.replace(transport, pass_fds=tuple(locks))
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="tmp-", dir=cache)))
+        fold = case_insensitive(cache) or case_insensitive(_nearest_dir(dest))
+        remote_rsync, tree = transport.survey(tree=fold)
+        local_rsync = local_rsync_version()
+        # nanosecond mtimes cross only between GNU rsyncs that carry them
+        ns_fetch = (local_rsync or (0,)) >= (3, 1, 3) and (remote_rsync or (0,)) >= (3, 1, 0)
+        ns_merge = (local_rsync or (0,)) >= (3, 1, 3)
+
         # raw and staging persist between runs, so each pull transfers and
         # remaps only what changed on the remote since the last one.
         staging = cache / "projects"
         log(f"fetching remote sessions (cache: {cache})…" if persistent
             else "fetching remote sessions…")
-        sources = _fetch(transport, cache, remote_names, verify=refresh)
+        fetched = _fetch(
+            transport, cache, remote_names, tree=tree, verify=refresh, ns_times=ns_fetch
+        )
+        sources = fetched.projects
         only = None if remote_names is None else set(remote_names)
         if not force:
             selected = sources if only is None else {
@@ -643,13 +803,29 @@ def pull(
             outside = find_outside_home_in(selected, local_home, mapper)
             if outside:
                 raise _outside_home_error(outside, target, local_home, pull=True)
+        # a mapping change can leave old paths in local copies rsync won't
+        # see as changed; check them on the next real pull, however it ends
+        pending = cache / "check-local-copies"
+        if persistent and staging_outdated(staging, mapper):
+            pending.touch()
         log("remapping paths…")
-        remapped_anew = sync_remapped_tree(
-            sources, staging, mapper, scratch=tmp, rebuild=refresh
+        staged = sync_remapped_tree(
+            sources, staging, mapper, scratch=tmp, fold=fold, rebuild=refresh
         )
+        # a selected pull merges only what the selected projects provide,
+        # even where they share a local dir with projects it didn't fetch
+        entries = {
+            rel: is_dir
+            for rel, (origin, is_dir) in staged.entries.items()
+            if only is None or origin in only
+        }
+        merged_dirs = None if only is None else {mapper.remap_dirname(n).lower() for n in only}
+        collisions = [
+            rel
+            for rel in staged.collisions
+            if merged_dirs is None or rel.split("/", 1)[0].lower() in merged_dirs
+        ]
 
-        if not dry_run and not allow_running and claude_running():
-            raise SyncError(RUNNING_MSG)  # it may have started since the first check
         marker = local_home / ".claude" / _PULL_MARKER
         first_pull = not marker.exists()
         if (
@@ -661,49 +837,33 @@ def pull(
         ):
             log("backing up local sessions…")
             backup = _make_backup(dest, local_home)
+        if not dry_run and not allow_running and claude_running():
+            # it may have started during the fetch, the prompt or the backup
+            raise SyncError(RUNNING_MSG)
 
         if not dry_run:
             dest.mkdir(parents=True, exist_ok=True)
         log("merging into local sessions…")
-        changes: list[str] = []
-        skipped: list[str] = []
+        plan = _merge_plan(staging, dest, entries)
+        listing = _write_list(tmp / "merge-list", plan.paths)
+        merge = {"files_from": listing, "excludes": (), "ns_times": ns_merge}
+        changes = transport.rsync(
+            f"{staging}/", f"{dest}/", dry_run=dry_run, checksum=refresh, **merge
+        )
         stale: list[str] = []
-        # the cache holds every project ever pulled: a selected pull
-        # merges just the selected ones, one project dir at a time
-        parts = [""] if only is None else [
-            f"{m}/" for m in dict.fromkeys(mapper.remap_dirname(n) for n in sorted(only))
-        ]
-        conflicts = _type_conflicts(staging, dest, parts)
-        for part in parts:
-            if part and part[:-1] in conflicts:
-                continue  # the project itself is a file or a link locally
-            excludes = [
-                "/" + _rsync_literal(c[len(part):]) for c in conflicts if c.startswith(part)
-            ]
-            src, dst = f"{staging}/{part}", f"{dest}/{part}"
-            merged = transport.rsync(
-                src, dst, dry_run=dry_run, checksum=refresh, excludes=excludes
-            )
-            newer = (
-                _skipped_newer(transport, src, dst, excludes) if verbose and not dry_run else []
-            )
-            differing: list[str] = []
-            if remapped_anew and not refresh and not dry_run:
-                # same size and mtime, so the merge kept the old remap
-                differing = [
+        if not dry_run and persistent:
+            if pending.exists() and not refresh:
+                # same size and mtime as before the mapping change, so the
+                # merge kept the old remap: report, never overwrite unasked
+                stale = [
                     line.split(maxsplit=1)[1]
                     for line in transport.rsync(
-                        src, dst, dry_run=True, checksum=True, excludes=excludes
+                        f"{staging}/", f"{dest}/", dry_run=True, checksum=True, **merge
                     )
-                    if len(line.split(maxsplit=1)) == 2 and line[1:2] == "f"
+                    if line[1:2] == "f" and len(line.split(maxsplit=1)) == 2
                 ]
-            if part:  # rsync reports paths relative to the project dir
-                merged = _relabel(merged, part[:-1])
-                newer = [f"{part}{path}" for path in newer]
-                differing = [f"{part}{path}" for path in differing]
-            changes += merged
-            skipped += newer
-            stale += differing
+            if not stale:
+                pending.unlink(missing_ok=True)
         if remote_names is None:
             changes += _pull_extras(cfg, transport, local_home, mapper, tmp, dry_run, log)
         if not dry_run:
@@ -713,11 +873,20 @@ def pull(
         changes=changes,
         dry_run=dry_run,
         backup=backup,
-        skipped=skipped,
-        conflicts=conflicts,
+        skipped=plan.newer if verbose else [],
+        conflicts=plan.conflicts,
         stale=stale,
+        collisions=collisions,
+        unrepresentable=fetched.unrepresentable,
         cache=cache if dry_run and persistent else None,
     )
+
+
+def _nearest_dir(path: Path) -> Path:
+    """``path`` or its closest existing ancestor."""
+    while not path.is_dir():
+        path = path.parent
+    return path
 
 
 def _relabel(lines: list[str], prefix: str) -> list[str]:

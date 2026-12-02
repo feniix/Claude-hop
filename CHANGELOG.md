@@ -14,33 +14,43 @@ adheres to [Semantic Versioning](https://semver.org/).
   changed on the remote since the last one; before, every pull (including
   `--dry-run`) copied and rewrote the remote's whole session store. The merge
   into `~/.claude/projects` is unchanged: newer wins, nothing is deleted.
-- The cache mirrors the remote's regular files (files removed there leave
-  it). It is keyed by host and home, so renaming a remote keeps it. A
-  manifest records which remote file produced each remapped copy, so a copy
-  is redone when its source, the mappings, or claude-hop's remap format
-  change.
-- It trusts rsync's size-and-time check. `pull --refresh` compares by
-  content instead and redoes every remapped copy: use it if a file can be
-  rewritten at the same size and time, or a host alias now names another
-  machine. After a mapping change, files whose new remap has the same size
-  and time as the local copy are listed for `--refresh` rather than
-  overwritten.
+- The cache mirrors the remote. Links are kept as inert links and never
+  followed; FIFOs and devices are left out; only regular files are read.
+  It is keyed by host and home, so renaming a remote keeps it. A manifest
+  records which remote file produced each remapped copy (size, mtime,
+  inode), so a copy is redone when its source, the mappings, or
+  claude-hop's remap format change.
+- Change detection is rsync's size-and-time check, to the nanosecond with
+  GNU rsync 3.1.3+ locally and 3.1.0+ remotely, to the second with macOS's
+  openrsync. `pull --refresh` compares contents instead and redoes every
+  remapped copy: use it if a file can be rewritten at the same size and
+  time, or a host alias now names another machine. After a mapping change,
+  files whose new remap rsync would skip are listed on each pull until
+  `--refresh` rewrites them; a dry run doesn't clear that.
 - `--dry-run` and `diff` update an existing cache and say so; they never
   create one.
 - It takes about twice the remote's session store on disk (the copy as
   fetched, which rsync diffs against, and the remapped copy). It is private
   (`0700`), tagged with `CACHEDIR.TAG`, and excluded from Time Machine (a
-  pull warns if that fails). `remotes remove` deletes the removed remote's
-  cache unless another remote uses it, and `doctor` reports the caches' size
-  and any no remote in the config uses.
+  pull warns if that fails). Its dirs must be real dirs outside the session
+  store. `remotes remove` deletes the removed remote's cache unless another
+  remote uses it, and `doctor` reports the caches' size and any no remote in
+  the config uses.
 - A pull that finds another pull using the same cache, or writing to the
-  same `~/.claude/projects`, stops with an error instead of racing it. rsync
-  inherits the locks, so one left running by a killed pull still holds them.
-- On a case-insensitive cache (macOS by default), remote project dirs whose
-  names differ only in case are each kept as an exact mirror, under their own
-  name, instead of overwriting each other.
-- Symlinks in the remote's project dirs are no longer followed or copied on
-  pull (sessions contain none; a link would point at a remote path).
+  same `~/.claude/projects`, stops with an error instead of racing it.
+  rsync inherits the locks, so one left running by a killed pull still
+  holds them.
+- On a case-insensitive cache or session store (macOS by default), remote
+  project dirs whose names differ only in case are each kept as an exact
+  mirror under their own name; paths inside a project that differ from a
+  sibling only in case are skipped and listed. A case-only rename on the
+  remote is followed in the cache.
+- A pull of named projects merges only what those projects provide, even
+  where they share a local dir with projects it didn't fetch. When two
+  remote projects that map to one local dir hold different copies of a
+  file, the pull lists it.
+- Pulling a named project that is a symlink on the remote is refused.
+- `pull --all` shows each remote's warnings, as a single pull does.
 
 ### Fixed
 
@@ -49,12 +59,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 - A pull could replace a newer local file with a remote directory of the same
   name, or write through a symlinked local project dir. Such paths are now
   left alone and listed.
+- A local file newer than the remote's by less than a second could be
+  overwritten (rsync compares whole seconds). The pull now compares
+  nanoseconds and keeps it.
 - Two pulls from different remotes into the same `~/.claude/projects` could
   both make a "first pull" backup in the same second, the second overwriting
   the first. Pulls into one session store now take a lock, and a backup never
   overwrites an earlier one.
-- A pull rechecks that Claude Code isn't running just before it writes, not
-  only at the start.
+- A pull rechecks that Claude Code isn't running just before it merges
+  (after the backup prompt), not only at the start.
 - After a mapping change that kept a path's length, a pull silently left the
   old paths in local sessions (same size and time, so rsync skipped them).
   It now lists them; `pull --refresh` rewrites them.

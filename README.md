@@ -122,25 +122,38 @@ extras (history/agents/skills) are skipped.
 
 - **Merge, never clobber.** rsync runs with `-u` (newer file wins) and never
   with `--delete` — a sync can only add or update sessions, never remove.
-  A pull leaves alone any path that is a file on one side and a folder (or a
-  symlink) on the other, and lists it, since rsync would replace it.
+  A pull also checks each file itself before rsync runs: a local file newer
+  to the nanosecond is kept (rsync alone compares whole seconds), and a path
+  that is a file on one side and a folder (or a symlink) on the other is
+  left alone and listed, since rsync would replace it.
 - **Staging, not in-place.** Remapping happens in a staging dir (a temp dir
   for push; for pull, a private per-remote cache under `~/.cache/claude-hop/`
   that makes the next pull incremental, at about twice the remote's session
   store in disk space); `~/.claude/projects/` is only ever touched by the
   merge itself. The cache is the only place claude-hop mirrors with
-  `--delete`; it skips symlinks and never follows one. Like the merge, it
-  trusts rsync's size-and-time check: a file rewritten at the same size and
-  time, or a host alias pointed at another machine, needs `pull --refresh`.
+  `--delete`. It must be a real directory outside the session store; links
+  from the remote are kept as inert links and never followed, and FIFOs and
+  devices are left out. A pull of named projects merges only what those
+  projects provide.
+- **Change detection.** The cache trusts rsync's size-and-time check, to the
+  nanosecond when both ends run GNU rsync 3.1.3 or later (3.1.0 remotely), to
+  the second otherwise (macOS's own openrsync). A file rewritten at the same
+  size and time, or a host alias pointed at another machine, needs
+  `pull --refresh`, which compares contents. After a mapping change, files
+  rsync would skip are listed on every pull until `--refresh` rewrites them.
   A `pull --dry-run` or `diff` writes no sessions; it updates the pull cache
   if one exists, and never creates one.
+- **Case-insensitive filesystems.** When the cache or the session store
+  ignores case (macOS by default), remote project dirs differing only in
+  case are cached apart; paths inside a project that differ from a sibling
+  only in case can't be stored at all, so they are skipped and listed.
 - **One pull at a time.** A pull into the same `~/.claude/projects/`, or
   using the same cache, as one already running stops with an error (an
   rsync left running by a killed pull still counts as running).
 - **Refuses to run alongside Claude Code.** Sessions are flushed to disk on
   exit, so syncing mid-session would miss your latest work. Override with
   `--force` if you know what you're doing. A pull checks again just before
-  it writes, but it is a process check: it can't see a Claude Code on
+  it merges (after any backup prompt), but it is a process check: it can't see a Claude Code on
   another machine writing to a shared disk.
 - **First-pull backup.** The first pull that would merge into existing local
   sessions offers a tarball backup (`~/.claude/backups/`) before touching

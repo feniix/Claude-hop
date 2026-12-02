@@ -422,7 +422,10 @@ def _run_all(
             table.add_row(name, f"[red]✗ {e}[/red]", "—")
             continue
         _summary_block(report)
+        _render_notes(report)
         result = "[cyan]dry run[/cyan]" if report.dry_run else "[green]✓ synced[/green]"
+        if report.conflicts or report.stale or report.collisions or report.unrepresentable:
+            result += " [yellow](see warnings)[/yellow]"
         table.add_row(name, result, str(report.total_files))
     console.print(table)
     if failures:
@@ -471,6 +474,28 @@ def _render_report(report: sync_mod.SyncReport, done_msg: str) -> None:
     if report.dry_run:
         console.print("[cyan]dry run — no sessions were written[/cyan]")
     _summary_block(report)
+    _render_notes(report)
+    if report.skipped:
+        console.print(
+            f"[yellow]⚠ {len(report.skipped)} file(s) skipped — destination copy is newer:[/yellow]"
+        )
+        for path in report.skipped:
+            console.print(f"  [dim]{path}[/dim]")
+    if report.summary and not report.dry_run:
+        console.print(done_msg)
+    _render_git_advisory(report)
+    if report.backup:
+        console.print(f"[dim]local sessions backed up to {report.backup}[/dim]")
+
+
+def _warn_list(header: str, paths: list[str]) -> None:
+    console.print(f"[yellow]⚠ {len(paths)} {header}:[/yellow]")
+    for path in paths:
+        console.print(f"  [dim]{path}[/dim]")
+
+
+def _render_notes(report: sync_mod.SyncReport) -> None:
+    """Warnings a pull can leave, for every command that runs one."""
     _render_cache_note(report)
     if report.conflicts:
         console.print(
@@ -487,17 +512,18 @@ def _render_report(report: sync_mod.SyncReport, done_msg: str) -> None:
         for path in report.stale:
             console.print(f"  [dim]{path}[/dim]")
         console.print("  rewrite them with [bold]claude-hop pull --refresh[/bold]")
-    if report.skipped:
-        console.print(
-            f"[yellow]⚠ {len(report.skipped)} file(s) skipped — destination copy is newer:[/yellow]"
+    if report.collisions:
+        _warn_list(
+            "file(s) differ between remote projects that map to one local project "
+            "(the last project's copy was used)",
+            report.collisions,
         )
-        for path in report.skipped:
-            console.print(f"  [dim]{path}[/dim]")
-    if report.summary and not report.dry_run:
-        console.print(done_msg)
-    _render_git_advisory(report)
-    if report.backup:
-        console.print(f"[dim]local sessions backed up to {report.backup}[/dim]")
+    if report.unrepresentable:
+        _warn_list(
+            "remote path(s) not pulled — they differ from another only in case, "
+            "which this filesystem can't hold apart",
+            report.unrepresentable,
+        )
 
 
 _ARGS_HELP = (
@@ -679,7 +705,7 @@ def diff(
             force=True,
         )
         _summary_block(incoming)
-        _render_cache_note(incoming)
+        _render_notes(incoming)
     except _FAILURES as e:
         console.print(f"[yellow]~[/yellow] {e}")
 

@@ -317,6 +317,24 @@ def test_pull_all_merges_from_every_remote(multi_env, not_running):
         assert session_cwd(out) == f"{local}/{rel}"
 
 
+@requires_rsync
+def test_pull_all_shows_each_remotes_warnings(multi_env, not_running):
+    local, mac_home, pad_home, _ = multi_env
+    f = make_session(mac_home, "work/a")
+    (f.parent / "node").mkdir()
+    (f.parent / "node" / "x.txt").write_text("remote dir")
+    make_session(local, "work/a", "node")  # a local file where the remote has a dir
+    make_session(pad_home, "work/b")
+    result = runner.invoke(app, ["pull", "--all", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "left alone" in result.output
+    assert "see warnings" in result.output
+
+    result = runner.invoke(app, ["pull", "--all", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert result.output.count("updated the pull cache") == 2
+
+
 def test_status_with_remote_argument(multi_env, not_running):
     local, _, pad_home, _ = multi_env
     make_session(local, "work/webshop")

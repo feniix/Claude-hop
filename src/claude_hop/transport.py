@@ -11,9 +11,12 @@ remove. Only claude-hop's own pull cache is mirrored with ``--delete``.
 
 from __future__ import annotations
 
+import functools
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -110,6 +113,7 @@ class Transport:
                 ["ssh", self.host, command],
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
@@ -124,14 +128,40 @@ class Transport:
     def remote_arg(self, path: str) -> str:
         return self._remote_arg(path)
 
-    def list_remote_dir(self, path: str) -> list[str]:
-        """Names of the entries directly inside a remote directory."""
+    def survey(self, *, tree: bool) -> tuple[tuple[int, ...] | None, list[str] | None]:
+        """The remote rsync's version (None if not GNU rsync) and, with
+        ``tree``, every path under the remote projects dir (relative, links
+        not followed) — one round trip."""
         if not self.host:
-            return sorted(os.listdir(path))
-        r = self.run_ssh(f"ls -A1 {shlex.quote(path)}")
+            entries = None
+            if tree:
+                entries = []
+                for dirpath, dirnames, filenames in os.walk(self.remote_projects):
+                    rel = os.path.relpath(dirpath, self.remote_projects)
+                    for name in dirnames + filenames:
+                        entries.append(name if rel == "." else f"{rel}/{name}")
+            return local_rsync_version(), entries
+        command = "rsync --version 2>/dev/null | head -n 1; printf '\\0'"
+        if tree:
+            command += f"; cd {shlex.quote(self.remote_projects)} && find . -mindepth 1 -print0"
+        r = self.run_ssh(command, timeout=300)
         if r.returncode != 0:
-            raise TransportError(f"could not list {path} on {self.host}: {r.stderr.strip()}")
-        return [line for line in r.stdout.splitlines() if line]
+            raise TransportError(
+                f"could not list {self.remote_projects} on {self.host}: {r.stderr.strip()}"
+            )
+        version, _, rest = r.stdout.partition("\0")
+        entries = [e[2:] for e in rest.split("\0") if e.startswith("./")] if tree else None
+        return parse_rsync_version(version), entries
+
+    def is_real_dir(self, path: str) -> bool:
+        """Whether ``path`` is a directory itself, not a symlink to one."""
+        if not self.host:
+            try:
+                return stat.S_ISDIR(os.lstat(path).st_mode)
+            except FileNotFoundError:
+                return False
+        q = shlex.quote(path)
+        return self.run_ssh(f"test -d {q} && test ! -L {q}").returncode == 0
 
     def remote_exists(self, path: str) -> bool:
         if not self.host:
@@ -165,6 +195,8 @@ class Transport:
         newer_wins: bool = True,
         mirror: bool = False,
         checksum: bool = False,
+        ns_times: bool = False,
+        files_from: Path | None = None,
         excludes: Sequence[str] = (),
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
@@ -172,23 +204,29 @@ class Transport:
         ``-u`` keeps whichever file is newer; nothing is ever deleted.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
         dry-run that surfaces files a real merge skipped.
-        ``mirror=True`` makes dst an exact copy of src's regular files and
-        dirs (``--delete``, no ``-u``), skipping symlinks and keeping every
-        copy writable by its owner. It is only for claude-hop's own pull
+        ``mirror=True`` makes dst an exact copy of src (``--delete``, no
+        ``-u``): symlinks are copied as links, never followed, and devices,
+        FIFOs and sockets are left out. It is only for claude-hop's own pull
         cache, never a session directory. ``checksum=True`` compares file
-        contents instead of size and mtime. ``excludes`` are extra rsync
-        exclude patterns (which also protect matching files in dst from
-        ``--delete``).
+        contents instead of size and mtime; ``ns_times=True`` compares mtimes
+        to the nanosecond (rsync >= 3.1.3 receiving). ``files_from`` is a
+        file of NUL-separated paths (relative to src) to copy instead of the
+        whole tree. ``excludes`` are extra rsync exclude patterns (which also
+        protect matching files in dst from ``--delete``).
         """
         cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
         for pattern in excludes:
             cmd += ["--exclude", pattern]
         if mirror:
-            cmd += ["--delete", "--no-links", "--chmod=Du+rwx,Fu+rw"]
+            cmd += ["--delete", "--no-specials", "--no-devices", "--chmod=Du+rwx,Fu+rw"]
         elif newer_wins:
             cmd.append("-u")
         if checksum:
             cmd.append("--checksum")
+        if ns_times:
+            cmd.append("--modify-window=-1")
+        if files_from is not None:
+            cmd += ["--from0", f"--files-from={files_from}"]
         if dry_run:
             cmd.append("--dry-run")
         cmd += [src, dst]
@@ -204,3 +242,19 @@ class Transport:
 
 def local_rsync_available() -> bool:
     return shutil.which("rsync") is not None
+
+
+def parse_rsync_version(line: str) -> tuple[int, ...] | None:
+    """GNU rsync's version from ``rsync --version``'s first line; None for
+    anything else (openrsync, which macOS ships, says so on that line)."""
+    m = re.match(r"\s*rsync\s+version\s+v?(\d+)\.(\d+)\.(\d+)", line)
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+@functools.cache
+def local_rsync_version() -> tuple[int, ...] | None:
+    try:
+        r = subprocess.run(["rsync", "--version"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    return parse_rsync_version(r.stdout.splitlines()[0] if r.stdout else "")

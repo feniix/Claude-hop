@@ -3,7 +3,11 @@ pulls, so a pull transfers and rewrites only what changed."""
 
 import json
 import os
+import shutil
+import signal
 import stat
+import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -12,9 +16,10 @@ from pathlib import Path
 import pytest
 
 from claude_hop import remap, sync
+from claude_hop import transport as transport_mod
 from claude_hop.config import Remote
 from claude_hop.remap import PathMapper, encode_path, sync_remapped_tree
-from claude_hop.transport import Transport
+from claude_hop.transport import Transport, TransportError, local_rsync_version
 from conftest import local_cfg, make_session, requires_rsync, session_cwd
 
 pytestmark = requires_rsync
@@ -56,12 +61,12 @@ def record_rsync(monkeypatch):
     return calls
 
 
-def remap_dir(raw, dest, mapper, **kw):
+def remap_dir(raw, dest, mapper, fold=False, **kw):
     """sync_remapped_tree over every project dir in ``raw``."""
     scratch = dest.parent / "scratch"
     scratch.mkdir(exist_ok=True)
     sources = {p.name: p for p in raw.iterdir() if p.is_dir()}
-    return sync_remapped_tree(sources, dest, mapper, scratch=scratch, **kw)
+    return sync_remapped_tree(sources, dest, mapper, scratch=scratch, fold=fold, **kw)
 
 
 def cache_of(remote, local):
@@ -155,8 +160,8 @@ def test_second_pull_transfers_and_remaps_only_changed_files(homes, not_running,
 
 
 def test_rewrite_keeping_mtime_is_still_remapped(tmp_path):
-    """rsync can replace a file and keep its mtime; the new inode and ctime
-    catch it."""
+    """rsync can replace a file and keep its mtime; the new inode catches it
+    (ctime can't be trusted: openrsync rewrites metadata on every run)."""
     src = tmp_path / "raw" / "-r-work"
     src.mkdir(parents=True)
     f = src / "s.jsonl"
@@ -165,9 +170,10 @@ def test_rewrite_keeping_mtime_is_still_remapped(tmp_path):
     mapper = PathMapper([("/r", "/l")])
     remap_dir(tmp_path / "raw", dest, mapper)
     mtime = f.stat().st_mtime_ns
-    time.sleep(0.05)  # older kernels keep ctime at coarse (jiffy) granularity
-    f.write_text('{"cwd":"/r/work","v":2}\n')
-    os.utime(f, ns=(mtime, mtime))
+    new = f.with_name("new")
+    new.write_text('{"cwd":"/r/work","v":2}\n')
+    os.utime(new, ns=(mtime, mtime))
+    os.replace(new, f)  # as rsync does
     remap_dir(tmp_path / "raw", dest, mapper)
     assert (dest / "-l-work" / "s.jsonl").read_text() == '{"cwd":"/l/work","v":2}\n'
 
@@ -189,8 +195,8 @@ def test_mapping_change_rebuilds_staging(tmp_path):
     raw.mkdir(parents=True)
     (raw / "s.jsonl").write_text('{"cwd":"/r/work"}\n')
     dest = tmp_path / "staging"
-    assert remap_dir(tmp_path / "raw", dest, PathMapper([("/r", "/l")])) is False
-    assert remap_dir(tmp_path / "raw", dest, PathMapper([("/r", "/m")])) is True
+    assert remap_dir(tmp_path / "raw", dest, PathMapper([("/r", "/l")])).changed is False
+    assert remap_dir(tmp_path / "raw", dest, PathMapper([("/r", "/m")])).changed is True
     assert sorted(p.name for p in dest.iterdir()) == ["-m-work"]
     assert (dest / "-m-work" / "s.jsonl").read_text() == '{"cwd":"/m/work"}\n'
     assert not list(dest.glob(".*"))  # the manifest is never merged
@@ -218,7 +224,7 @@ def test_old_cache_stamp_is_upgraded_without_a_rebuild_flag(tmp_path):
     (tmp_path / "staging.mapper").write_text(
         json.dumps({"format": remap.REMAP_FORMAT, "pairs": mapper.pairs})
     )
-    assert remap_dir(tmp_path / "raw", dest, mapper) is False  # same mappings
+    assert remap_dir(tmp_path / "raw", dest, mapper).changed is False  # same mappings
     assert not (tmp_path / "staging.mapper").exists()
     assert (dest / "-l-work" / "s.jsonl").read_text() == '{"cwd":"/l/work"}\n'
 
@@ -529,15 +535,18 @@ def test_same_length_mapping_change_is_reported_then_repaired(homes, not_running
 # --- never write outside the cache, never lose a local file ------------------
 
 
-def test_remote_symlinks_are_not_cached(homes, not_running):
+def test_remote_symlinks_are_never_followed(homes, not_running):
     local, remote = homes
     f = make_session(remote, "work/a")
     (f.parent / "link.jsonl").symlink_to(f)
     projects = remote / ".claude" / "projects"
     (projects / encode_path(f"{remote}/work/linked")).symlink_to(f.parent)
     sync.pull(local_cfg(remote), local_home=local, confirm=no)
-    raw = cache_of(remote, local) / "raw"
-    assert not [p for p in raw.rglob("*") if p.is_symlink()]
+    cache = cache_of(remote, local)
+    assert not [p for p in (cache / "projects").rglob("*") if p.is_symlink()]
+    live = local / ".claude" / "projects"
+    assert not [p for p in live.rglob("*") if p.is_symlink()]
+    assert not (live / encode_path(f"{local}/work/linked")).exists()
 
 
 def test_symlink_in_cache_is_never_followed(homes, not_running):
@@ -649,12 +658,8 @@ class FakeTransport:
     remote_projects = "/remote/.claude/projects"
     remote_projects_arg = "host:/remote/.claude/projects"
 
-    def __init__(self, listing):
-        self.listing = listing
+    def __init__(self):
         self.calls = []
-
-    def list_remote_dir(self, path):
-        return self.listing
 
     def remote_arg(self, path):
         return f"host:{path}"
@@ -664,10 +669,9 @@ class FakeTransport:
         return []
 
 
-def test_fetch_keeps_case_clashing_dirs_apart(tmp_path, monkeypatch):
-    monkeypatch.setattr(sync, "case_insensitive", lambda d: True)
-    t = FakeTransport(["-h-Proj", "-h-proj", "-h-other"])
-    sources = sync._fetch(t, tmp_path, None)
+def test_fetch_keeps_case_clashing_dirs_apart(tmp_path):
+    t = FakeTransport()
+    sources = sync._fetch(t, tmp_path, None, tree=["-h-Proj", "-h-proj", "-h-other"]).projects
     (src, dst, kw), *rest = t.calls
     assert (src, dst) == ("host:/remote/.claude/projects/", f"{tmp_path / 'raw'}/")
     assert kw["mirror"] is True
@@ -680,18 +684,16 @@ def test_fetch_keeps_case_clashing_dirs_apart(tmp_path, monkeypatch):
     assert set(sources) == {"-h-Proj", "-h-proj"}  # -h-other: the fake copied nothing
 
 
-def test_fetch_mirrors_everything_on_case_sensitive_cache(tmp_path, monkeypatch):
-    monkeypatch.setattr(sync, "case_insensitive", lambda d: False)
-    t = FakeTransport(["-h-Proj", "-h-proj"])
-    sync._fetch(t, tmp_path, ["-h-Proj", "-h-proj"])
+def test_fetch_mirrors_everything_on_case_sensitive_cache(tmp_path):
+    t = FakeTransport()
+    sync._fetch(t, tmp_path, ["-h-Proj", "-h-proj"], tree=None)
     raw = tmp_path / "raw"
     assert [d for _, d, _ in t.calls] == [f"{raw / n}/" for n in ("-h-Proj", "-h-proj")]
 
 
-def test_fetch_follows_a_case_only_rename(tmp_path, monkeypatch):
-    monkeypatch.setattr(sync, "case_insensitive", lambda d: True)
+def test_fetch_follows_a_case_only_rename(tmp_path):
     (tmp_path / "raw" / "-h-proj").mkdir(parents=True)
-    sync._fetch(FakeTransport(["-h-Proj"]), tmp_path, None)
+    sync._fetch(FakeTransport(), tmp_path, None, tree=["-h-Proj"])
     assert os.listdir(tmp_path / "raw") == ["-h-Proj"]
 
 
@@ -709,8 +711,10 @@ def test_case_clashing_projects_stay_exact_mirrors(homes, not_running, monkeypat
     make_session(remote, "work/other")
 
     class Split(Transport):
-        def list_remote_dir(self, path):
-            return sorted([upper, lower, *os.listdir(path)])
+        def survey(self, *, tree):
+            version, entries = super().survey(tree=tree)
+            extra = [f"{n}/{p.name}" for n, d in homes_of.items() for p in d.iterdir()]
+            return version, [*entries, upper, lower, *extra] if tree else None
 
         def remote_arg(self, path):
             name = path.rsplit("/", 1)[-1]
@@ -725,3 +729,382 @@ def test_case_clashing_projects_stay_exact_mirrors(homes, not_running, monkeypat
     (homes_of[lower] / "L.jsonl").unlink()
     sync.pull(cfg, local_home=local, confirm=no)
     assert sorted(p.name for p in staged.iterdir()) == ["U.jsonl"]
+
+
+# --- second review: managed roots, selections, special files, rsync flavours -
+
+
+def test_symlinked_staging_dir_is_never_pruned_through(homes, not_running):
+    local, remote = homes
+    make_session(remote, "work/a")
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    fake_live = local / "fake-live"
+    (fake_live / "-local-only").mkdir(parents=True)
+    (fake_live / "-local-only" / "keep.jsonl").write_text("x")
+    staging = cache_of(remote, local) / "projects"
+    shutil.rmtree(staging)
+    staging.symlink_to(fake_live)
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert (fake_live / "-local-only" / "keep.jsonl").exists()
+    assert not staging.is_symlink()
+    assert local_out(local, "work/a").exists()
+
+
+def test_symlinked_cache_dir_is_refused(homes, not_running):
+    local, remote = homes
+    make_session(remote, "work/a")
+    elsewhere = local / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "f").write_text("x")
+    cache = cache_of(remote, local)
+    cache.parent.mkdir(parents=True)
+    cache.symlink_to(elsewhere)
+    with pytest.raises(sync.SyncError, match="is a symlink"):
+        sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert (elsewhere / "f").exists()
+
+
+def test_cache_inside_the_session_store_is_refused(homes, not_running, monkeypatch):
+    local, remote = homes
+    make_session(remote, "work/a")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(local / ".claude" / "projects" / "cache"))
+    with pytest.raises(sync.SyncError, match="overlaps"):
+        sync.pull(local_cfg(remote), local_home=local, confirm=no)
+
+
+def test_staged_symlink_is_replaced_not_merged(homes, not_running):
+    local, remote = homes
+    make_session(remote, "work/a", extra="x" * 300 + "\n")
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    staged = cache_of(remote, local) / "projects" / encode_path(f"{local}/work/a") / "s1.jsonl"
+    st = staged.stat()
+    # a link whose own size and mtime match the file it replaced
+    parts = ["d" * 200] * ((st.st_size - len(str(local))) // 201) + ["d"]
+    parts[-1] += "d" * (st.st_size - len(str(local.joinpath(*parts))))  # exact length
+    decoy = local.joinpath(*parts)
+    decoy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(staged, decoy)
+    staged.unlink()
+    staged.symlink_to(decoy)
+    os.utime(staged, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+    assert staged.lstat().st_size == st.st_size
+    mine = local_out(local, "work/a")
+    mine.unlink()
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert not staged.is_symlink()
+    assert mine.is_file() and not mine.is_symlink()
+
+
+def test_selected_pull_never_restores_an_unselected_projects_file(homes, not_running):
+    local, remote = homes
+    cfg = collide(remote, local)
+    sync.pull(cfg, local_home=local, confirm=no)
+    (remote / ".claude" / "projects" / encode_path(f"{remote}/proj") / "b.jsonl").unlink()
+    local_out(local, "proj", "b.jsonl").unlink()
+    sync.pull(cfg, local_home=local, projects=[encode_path("/mnt/c/proj")])
+    assert local_out(local, "proj", "a.jsonl").exists()
+    assert not local_out(local, "proj", "b.jsonl").exists()
+
+
+def test_differing_copies_from_colliding_projects_are_reported(homes, not_running):
+    local, remote = homes
+    cfg = collide(remote, local)
+    a = remote / ".claude" / "projects" / encode_path("/mnt/c/proj")
+    (a / "same.txt").write_text("from a")
+    (a.with_name(encode_path(f"{remote}/proj")) / "same.txt").write_text("from b")
+    report = sync.pull(cfg, local_home=local, confirm=no)
+    project = encode_path(f"{local}/proj")
+    assert report.collisions == [f"{project}/same.txt"]
+    # selecting only the project that lost: its copy is not merged over the winner's
+    local_out(local, "proj", "same.txt").unlink()
+    first = min(a.name, encode_path(f"{remote}/proj"))
+    report = sync.pull(cfg, local_home=local, projects=[first])
+    assert report.collisions == [f"{project}/same.txt"]
+    assert not local_out(local, "proj", "same.txt").exists()
+
+
+def test_remote_file_turned_symlink_leaves_the_cache(homes, not_running):
+    local, remote = homes
+    f = make_session(remote, "work/a", "s1.jsonl")
+    other = make_session(remote, "work/a", "s2.jsonl")
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    f.unlink()
+    f.symlink_to(other)
+    local_out(local, "work/a", "s1.jsonl").unlink()
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert not local_out(local, "work/a", "s1.jsonl").exists()
+
+
+def test_selecting_a_symlinked_remote_project_is_refused(homes, not_running):
+    local, remote = homes
+    f = make_session(remote, "work/a")
+    alias = remote / ".claude" / "projects" / encode_path(f"{remote}/work/alias")
+    alias.symlink_to(f.parent)
+    with pytest.raises(sync.SyncError, match="not a directory"):
+        sync.pull(
+            local_cfg(remote), local_home=local, projects=[encode_path(f"{local}/work/alias")]
+        )
+
+
+def test_remote_fifo_is_skipped_without_hanging(homes, not_running):
+    local, remote = homes
+    f = make_session(remote, "work/a")
+    os.mkfifo(f.parent / "pipe.jsonl")
+
+    def hung(*_):
+        raise TimeoutError("pull hung on a FIFO")
+
+    old = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(30)
+    try:
+        sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    assert local_out(local, "work/a").exists()
+    assert not local_out(local, "work/a", "pipe.jsonl").exists()
+
+
+def test_fifo_in_the_cache_is_never_read(tmp_path):
+    raw = tmp_path / "raw" / "-r-work"
+    raw.mkdir(parents=True)
+    (raw / "s.jsonl").write_text('{"cwd":"/r/work"}\n')
+    os.mkfifo(raw / "pipe.jsonl")
+    dest = tmp_path / "staging"
+    old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError()))
+    signal.alarm(10)
+    try:
+        remap_dir(tmp_path / "raw", dest, PathMapper([("/r", "/l")]))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    assert os.listdir(dest / "-l-work") == ["s.jsonl"]
+
+
+def test_paths_differing_only_in_case_are_reported_not_merged(homes, not_running, monkeypatch):
+    local, remote = homes
+    f = make_session(remote, "work/a")
+    (f.parent / "Notes.txt").write_text("x")
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    name = encode_path(f"{remote}/work/a")
+
+    class Clash(Transport):  # a case-sensitive remote that also holds notes.txt
+        def survey(self, *, tree):
+            version, entries = super().survey(tree=True)
+            return version, [*entries, f"{name}/notes.txt"]
+
+    monkeypatch.setattr(sync, "Transport", Clash)
+    report = sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert sorted(report.unrepresentable) == [f"{name}/Notes.txt", f"{name}/notes.txt"]
+    assert not (cache_of(remote, local) / "raw" / name / "Notes.txt").exists()
+    assert local_out(local, "work/a").exists()
+
+
+def test_case_only_rename_respells_staging(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "-r-Work").mkdir(parents=True)
+    (raw / "-r-Work" / "S.jsonl").write_text('{"cwd":"/r/Work"}\n')
+    dest = tmp_path / "staging"
+    mapper = PathMapper([("/r", "/l")])
+    remap_dir(raw, dest, mapper, fold=True)
+    shutil.rmtree(raw / "-r-Work")
+    (raw / "-r-work").mkdir()
+    (raw / "-r-work" / "s.jsonl").write_text('{"cwd":"/r/work"}\n')
+    remap_dir(raw, dest, mapper, fold=True)
+    assert os.listdir(dest) == ["-l-work"]
+    assert os.listdir(dest / "-l-work") == ["s.jsonl"]
+
+
+T = 1_700_000_000 * 10**9
+
+
+def test_local_file_newer_by_a_fraction_of_a_second_is_kept(homes, not_running):
+    local, remote = homes
+    f = make_session(remote, "work/a", extra="remote, a longer line\n")
+    os.utime(f, ns=(T, T + 100_000_000))
+    mine = make_session(local, "work/a", extra="local\n")
+    os.utime(mine, ns=(T, T + 900_000_000))
+    report = sync.pull(local_cfg(remote), local_home=local, verbose=True, confirm=no)
+    assert mine.read_text().endswith("local\n")
+    assert report.skipped == [f"{encode_path(f'{local}/work/a')}/s1.jsonl"]
+
+
+@pytest.mark.skipif(
+    (local_rsync_version() or (0,)) < (3, 1, 3), reason="needs GNU rsync >= 3.1.3"
+)
+def test_same_size_rewrite_within_a_second_is_fetched(homes, not_running):
+    local, remote = homes
+    f = make_session(remote, "work/a", extra="old\n")
+    os.utime(f, ns=(T, T + 100_000_000))
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    local_out(local, "work/a").unlink()
+    f.write_text(f.read_text().replace("old", "new"))
+    os.utime(f, ns=(T, T + 600_000_000))
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert local_out(local, "work/a").read_text().endswith("new\n")
+
+
+def test_claude_started_during_the_backup_prompt_stops_the_pull(homes, monkeypatch):
+    local, remote = homes
+    make_session(remote, "work/a")
+    make_session(local, "work/mine")
+    running = {"now": False}
+    monkeypatch.setattr(sync, "claude_running", lambda: running["now"])
+
+    def confirm(_msg):
+        running["now"] = True  # started while the prompt was open
+        return False
+
+    with pytest.raises(sync.SyncError, match="running"):
+        sync.pull(local_cfg(remote), local_home=local, confirm=confirm)
+    assert not local_out(local, "work/a").exists()
+
+
+def test_dry_run_keeps_the_mapping_check_for_the_real_pull(homes, not_running):
+    local, remote = homes
+    make_session(remote, "work/a", extra='{"file":"/srv/data/x"}\n')
+    old = {f"{local}/oldxx": "/srv/data"}
+    new = {f"{local}/newxx": "/srv/data"}
+    sync.pull(local_cfg(remote, old), local_home=local, confirm=no)
+    sync.pull(local_cfg(remote, new), local_home=local, dry_run=True)
+    report = sync.pull(local_cfg(remote, new), local_home=local, confirm=no)
+    assert report.stale == [f"{encode_path(f'{local}/work/a')}/s1.jsonl"]
+    report = sync.pull(local_cfg(remote, new), local_home=local, confirm=no)
+    assert report.stale  # still listed until repaired
+    sync.pull(local_cfg(remote, new), local_home=local, confirm=no, refresh=True)
+    assert sync.pull(local_cfg(remote, new), local_home=local, confirm=no).stale == []
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda d: {**d, "files": None},
+        lambda d: {**d, "files": {"k": "not a list"}},
+        lambda d: {**d, "format": "1"},
+        lambda d: [],
+    ],
+)
+def test_malformed_manifest_is_a_cache_miss(tmp_path, damage):
+    raw = tmp_path / "raw" / "-r-work"
+    raw.mkdir(parents=True)
+    (raw / "s.jsonl").write_text('{"cwd":"/r/work"}\n')
+    dest = tmp_path / "staging"
+    mapper = PathMapper([("/r", "/l")])
+    remap_dir(tmp_path / "raw", dest, mapper)
+    manifest = tmp_path / "staging.manifest"
+    manifest.write_text(json.dumps(damage(json.loads(manifest.read_text()))))
+    remap_dir(tmp_path / "raw", dest, mapper)
+    assert (dest / "-l-work" / "s.jsonl").read_text() == '{"cwd":"/l/work"}\n'
+
+
+# --- real rsync processes: killed mid-fetch, and macOS's openrsync ----------
+
+
+@pytest.fixture
+def rsync_wrapper(tmp_path, monkeypatch):
+    """Put an ``rsync`` script first on PATH: it runs ``body`` for mirror
+    (cache) transfers, then the real rsync."""
+    real = shutil.which("rsync")
+
+    def install(body):
+        bin_dir = tmp_path / "wrapbin"
+        bin_dir.mkdir(exist_ok=True)
+        script = bin_dir / "rsync"
+        script.write_text(
+            f'#!/bin/sh\ncase "$*" in *--delete*) {body} ;; esac\nexec {real} "$@"\n'
+        )
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        transport_mod.local_rsync_version.cache_clear()
+        return real
+
+    yield install
+    transport_mod.local_rsync_version.cache_clear()
+
+
+def test_fetch_killed_mid_transfer_recovers(homes, not_running, rsync_wrapper, monkeypatch):
+    local, remote = homes
+    make_session(remote, "work/a", "one.jsonl")
+    make_session(remote, "work/a", "two.jsonl")
+    path = os.environ["PATH"]
+    real = rsync_wrapper("")
+    rsync_wrapper(f'{real} --exclude two.jsonl "$@"; kill -9 $$')
+    with pytest.raises(TransportError):
+        sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    monkeypatch.setenv("PATH", path)
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    for name in ("one.jsonl", "two.jsonl"):
+        assert session_cwd(local_out(local, "work/a", name)) == f"{local}/work/a"
+
+
+def test_rsync_outliving_a_killed_pull_keeps_the_locks(homes, rsync_wrapper, tmp_path):
+    local, remote = homes
+    make_session(remote, "work/a")
+    started = tmp_path / "rsync-started"
+    rsync_wrapper(f"echo $$ > {started}; exec sleep 60")
+    code = (
+        "import sys; from pathlib import Path; from claude_hop import sync; "
+        "from claude_hop.config import Config, Remote; "
+        f"cfg = Config(remotes={{'d': Remote(name='d', host='', home={str(remote)!r})}}); "
+        f"sync.pull(cfg, local_home=Path({str(local)!r}), force=True, confirm=lambda m: False)"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
+    parent = subprocess.Popen([sys.executable, "-c", code], env=env)
+    try:
+        for _ in range(200):
+            if started.exists() and started.read_text().strip():
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("rsync never started")
+        parent.kill()
+        parent.wait()
+        cache = cache_of(remote, local)
+        with pytest.raises(sync.SyncError, match="busy"), sync._locked(
+            sync._cache_lock(cache), "busy"
+        ):
+            pass
+        with pytest.raises(sync.SyncError, match="busy"), sync._locked(
+            local / ".claude" / ".claude-hop.lock", "busy"
+        ):
+            pass
+    finally:
+        parent.kill()
+        if started.exists() and started.read_text().strip():
+            os.kill(int(started.read_text()), signal.SIGKILL)
+    time.sleep(0.2)
+    with sync._locked(sync._cache_lock(cache_of(remote, local)), "busy"):
+        pass  # released once that rsync is gone
+
+
+SYSTEM_RSYNC = Path("/usr/bin/rsync")
+OPENRSYNC = SYSTEM_RSYNC.exists() and "openrsync" in subprocess.run(
+    [str(SYSTEM_RSYNC), "--version"], capture_output=True, text=True
+).stdout
+
+
+@pytest.fixture
+def openrsync(tmp_path, monkeypatch):
+    if not OPENRSYNC:
+        pytest.skip("macOS openrsync not installed")
+    bin_dir = tmp_path / "sysbin"
+    bin_dir.mkdir()
+    (bin_dir / "rsync").symlink_to(SYSTEM_RSYNC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    transport_mod.local_rsync_version.cache_clear()
+    yield
+    transport_mod.local_rsync_version.cache_clear()
+
+
+def test_openrsync_second_pull_remaps_nothing(homes, not_running, openrsync, monkeypatch):
+    local, remote = homes
+    make_session(remote, "work/a", "one.jsonl")
+    make_session(remote, "work/a", "two.jsonl")
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    calls = count_remaps(monkeypatch)
+    sync.pull(local_cfg(remote), local_home=local, confirm=no)
+    assert calls == []
+
+
+def test_openrsync_read_only_remote_tree(homes, not_running, openrsync):
+    test_read_only_remote_tree_and_type_change_at_top(homes, None)

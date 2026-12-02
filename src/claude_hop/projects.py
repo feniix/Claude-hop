@@ -34,6 +34,8 @@ def recover_path(project_dir: Path, name: str | None = None) -> tuple[str | None
     name = project_dir.name if name is None else name
     saw_cwd = False
     for session in sorted(project_dir.glob("*.jsonl")):
+        if not session.is_file() or session.is_symlink():
+            continue  # a link (or FIFO) from a remote must not be opened here
         try:
             with open(session, encoding="utf-8", errors="replace") as f:
                 for i, line in enumerate(f):

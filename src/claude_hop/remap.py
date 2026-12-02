@@ -12,12 +12,15 @@ rewrite as ordered, single-pass string substitution.
 
 from __future__ import annotations
 
+import filecmp
 import json
 import os
 import re
 import shutil
+import stat
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 _ENCODE_RE = re.compile(r"[^A-Za-z0-9]")
@@ -164,96 +167,131 @@ def remap_tree(
 REMAP_FORMAT = 1
 
 
+@dataclass
+class StagedTree:
+    """What ``sync_remapped_tree`` left in its dest dir."""
+
+    # rebuilt because the mappings or REMAP_FORMAT changed
+    changed: bool
+    # every output, relative to the dest dir -> (source project, is a dir)
+    entries: dict[str, tuple[str, bool]]
+    # outputs that more than one source project provides, with different
+    # contents (the last project in sorted order won)
+    collisions: list[str]
+
+
+def _fingerprint_of(mapper: PathMapper) -> dict:
+    return {"format": REMAP_FORMAT, "pairs": [list(p) for p in mapper.pairs]}
+
+
+def staging_outdated(dest_root: Path, mapper: PathMapper) -> bool:
+    """Whether ``dest_root`` was made with other mappings or format."""
+    previous, _files = _read_manifest(*_manifest_paths(dest_root))
+    return previous is not None and previous != _fingerprint_of(mapper)
+
+
+def _manifest_paths(dest_root: Path) -> tuple[Path, Path]:
+    return (
+        dest_root.with_name(dest_root.name + ".manifest"),
+        dest_root.with_name(dest_root.name + ".mapper"),  # 0.4.x-era stamp
+    )
+
+
 def sync_remapped_tree(
     sources: Mapping[str, Path],
     dest_root: Path,
     mapper: PathMapper,
     *,
     scratch: Path,
+    fold: bool,
     rebuild: bool = False,
-) -> bool:
+) -> StagedTree:
     """Keep ``dest_root`` the remapped form of ``sources`` (project dir name
     -> the dir holding it), rewriting only what changed since the last call.
 
     ``remap_tree`` rebuilds everything; this is its incremental form for a
-    staging dir that outlives one run. A manifest beside ``dest_root`` (not
-    in it: it is merged as is) records, for every output, which source file
-    produced it and that file's size, mtime, ctime and inode. An output is
-    redone when any of those changed, when another source now wins its path,
-    or when the output itself was touched. Outputs whose source disappeared
-    are dropped. Different mappings or a new ``REMAP_FORMAT`` redo
-    everything, as does ``rebuild``. Temp files go in ``scratch``, which
-    must be on the same filesystem and outside ``dest_root``.
+    staging dir that outlives one run. Only real directories and regular
+    files are read or written: symlinks, FIFOs and the like are skipped in
+    the sources and removed from ``dest_root``, and no link is followed.
+    A manifest beside ``dest_root`` (not in it: it is merged as is)
+    records, for every output, which source file produced it and that
+    file's size, mtime and inode (rsync replaces a file through a new
+    inode). An output is redone when any of those changed, when another
+    source now wins its path, or when the output itself was touched.
+    Outputs whose source disappeared are dropped. Different mappings or a
+    new ``REMAP_FORMAT`` redo everything, as does ``rebuild``. Temp files
+    go in ``scratch``, which must be on the same filesystem and outside
+    ``dest_root``.
 
-    When several projects remap to the same directory, the last one in
-    sorted order wins for a file both have; files only one of them has are
-    all kept. On a case-insensitive filesystem, names that differ only in
-    case count as the same. Symlinks are skipped.
-
-    Returns whether an existing copy made with other mappings (or another
-    format) was discarded.
+    ``fold`` treats names that differ only in case as the same (set it when
+    the cache or the session store is case-insensitive); existing outputs
+    are then respelled to match their source. When several projects remap
+    to the same directory, the last one in sorted order wins for a file
+    both have; files only one of them has are all kept.
     """
-    manifest_path = dest_root.with_name(dest_root.name + ".manifest")
-    legacy_stamp = dest_root.with_name(dest_root.name + ".mapper")
-    fingerprint = {"format": REMAP_FORMAT, "pairs": [list(p) for p in mapper.pairs]}
+    manifest_path, legacy_stamp = _manifest_paths(dest_root)
+    fingerprint = _fingerprint_of(mapper)
     previous, files = _read_manifest(manifest_path, legacy_stamp)
     changed = previous is not None and previous != fingerprint
     if changed or rebuild or previous is None:
         files = {}
-        if dest_root.exists():
-            shutil.rmtree(dest_root)
+        _remove_any(dest_root)
     legacy_stamp.unlink(missing_ok=True)
-    dest_root.mkdir(parents=True, exist_ok=True)
-    fold = case_insensitive(scratch)  # probe outside the merged tree
-    for stray in dest_root.iterdir():
-        if not stray.is_dir() or stray.is_symlink():
-            stray.unlink()  # only project dirs belong at the top: it is merged as is
+    if not _is_real_dir(dest_root):
+        _remove_any(dest_root)
+        dest_root.mkdir(parents=True)
 
-    def key(path: Path) -> str:
-        rel = str(path.relative_to(dest_root))
+    def key(rel: str) -> str:
         return rel.lower() if fold else rel
 
     # Plan every output first, so a project that shares its target dir with
     # another can't treat the other's files as stale.
-    plan: dict[str, tuple[str, Path, Path]] = {}  # key -> (source id, source, output)
-    targets: dict[str, Path] = {}
+    plan: dict[str, tuple[str, str, Path, bool]] = {}  # key -> (project, rel, source, is dir)
+    collided: dict[str, str] = {}  # key -> rel
+    targets: dict[str, str] = {}
     for name in sorted(sources):
         proj = sources[name]
-        if proj.is_symlink() or not proj.is_dir():
+        if not _is_real_dir(proj):
             continue
-        target = dest_root / mapper.remap_dirname(name)
+        target = mapper.remap_dirname(name)
         target = targets.setdefault(key(target), target)
-        plan[key(target)] = (name, proj, target)
+        plan[key(target)] = (name, target, proj, True)
         blocked: list[str] = []  # dirs whose path another project's file holds
-        for f in sorted(proj.rglob("*")):
-            if f.is_symlink():
-                continue  # sessions hold none; a remote link means nothing here
-            out = target / f.relative_to(proj)
-            k = key(out)
+        for sub, is_dir in _walk_real(proj):
+            rel = f"{target}/{sub}"
+            k = key(rel)
             if any(k.startswith(b + "/") for b in blocked):
                 continue
-            if k in plan and plan[k][1].is_dir() != f.is_dir():
+            earlier = plan.get(k)
+            if earlier is not None and earlier[3] != is_dir:
                 # a file and a dir at one path, from two projects: the first wins
-                if f.is_dir():
+                if is_dir:
                     blocked.append(k)
                 continue
-            plan[k] = (f"{name}/{f.relative_to(proj)}", f, out)
+            if earlier is not None and not is_dir and not _same_bytes(earlier[2], proj / sub):
+                collided[k] = rel
+            plan[k] = (name, rel, proj / sub, is_dir)
+
+    if fold:
+        _respell(dest_root, [rel for _n, rel, _f, _d in plan.values()])
 
     written: dict[str, list] = {}
     try:
-        for k, (src_id, f, out) in sorted(plan.items()):
-            if f.is_dir():
-                if out.is_symlink() or (out.exists() and not out.is_dir()):
-                    out.unlink()
-                out.mkdir(parents=True, exist_ok=True)
+        for k, (name, rel, f, is_dir) in sorted(plan.items()):
+            out = dest_root / rel
+            if is_dir:
+                if not _is_real_dir(out):
+                    _remove_any(out)
+                    out.mkdir()
                 continue
-            if out.is_dir() and not out.is_symlink():
+            if _is_real_dir(out):
                 shutil.rmtree(out)
-            entry = _fingerprint(src_id, f)
+            st = f.stat(follow_symlinks=False)
+            src_id = f"{name}/{f.relative_to(sources[name])}"
+            entry = [src_id, st.st_size, st.st_mtime_ns, st.st_ino]
             if files.get(k) == entry + _out_stat(out):
                 written[k] = files[k]
                 continue
-            out.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(dir=scratch)
             os.close(fd)
             tmp = Path(tmp_name)
@@ -270,22 +308,77 @@ def sync_remapped_tree(
         # what is on disk now, even if a later file failed
         _write_manifest(manifest_path, fingerprint, written)
 
-    for target in targets.values():
-        for stale in sorted(target.rglob("*"), reverse=True):
-            if key(stale) not in plan:
-                if stale.is_dir() and not stale.is_symlink():
-                    shutil.rmtree(stale)
-                else:
-                    stale.unlink()
-    for leftover in dest_root.iterdir():
-        if key(leftover) not in targets:
-            shutil.rmtree(leftover)
-    return changed
+    for dirpath, dirnames, filenames in os.walk(dest_root, topdown=False):
+        for entry_name in dirnames + filenames:
+            path = Path(dirpath) / entry_name
+            planned = plan.get(key(str(path.relative_to(dest_root))))
+            if planned is None or planned[3] != _is_real_dir(path):
+                _remove_any(path)
+    return StagedTree(
+        changed=changed,
+        entries={rel: (name, is_dir) for name, rel, _f, is_dir in plan.values()},
+        collisions=sorted(collided.values()),
+    )
 
 
-def _fingerprint(src_id: str, src: Path) -> list:
-    s = src.stat(follow_symlinks=False)
-    return [src_id, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino]
+def _walk_real(root: Path) -> Iterator[tuple[str, bool]]:
+    """(path relative to ``root``, is a dir) for every real directory and
+    regular file below ``root``, sorted, without following symlinks."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        prefix = "" if rel_dir == "." else rel_dir + "/"
+        kept = []
+        for name in dirnames:
+            if stat.S_ISDIR(os.lstat(os.path.join(dirpath, name)).st_mode):
+                kept.append(name)
+        dirnames[:] = kept  # os.walk lists symlinks to dirs here; never enter them
+        found = [(prefix + name, True) for name in kept]
+        for name in filenames:
+            if stat.S_ISREG(os.lstat(os.path.join(dirpath, name)).st_mode):
+                found.append((prefix + name, False))
+        yield from sorted(found)
+
+
+def _respell(dest_root: Path, rels: Iterable[str]) -> None:
+    """On a case-insensitive filesystem, rename existing entries whose
+    spelling differs from the planned one (a remote case-only rename)."""
+    children: dict[str, set[str]] = {}
+    for rel in rels:
+        parent, _, name = rel.rpartition("/")
+        children.setdefault(parent, set()).add(name)
+    for parent in sorted(children, key=lambda p: (p.count("/"), p) if p else (-1, "")):
+        d = dest_root / parent if parent else dest_root
+        if not _is_real_dir(d):
+            continue
+        on_disk = {n.lower(): n for n in os.listdir(d)}
+        for name in children[parent]:
+            actual = on_disk.get(name.lower())
+            if actual is not None and actual != name:
+                os.rename(d / actual, d / name)
+
+
+def _same_bytes(a: Path, b: Path) -> bool:
+    return filecmp.cmp(a, b, shallow=False)
+
+
+def _is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _remove_any(path: Path) -> None:
+    """Remove whatever is at ``path`` (never following a symlink)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
 
 
 def _out_stat(out: Path) -> list:
@@ -293,21 +386,43 @@ def _out_stat(out: Path) -> list:
         o = out.stat(follow_symlinks=False)
     except FileNotFoundError:
         return [None, None]
+    if not stat.S_ISREG(o.st_mode):
+        return [None, None]
     return [o.st_size, o.st_mtime_ns]
 
 
+def _valid_files(files: object) -> bool:
+    return isinstance(files, dict) and all(
+        isinstance(k, str)
+        and isinstance(v, list)
+        and len(v) == 6
+        and isinstance(v[0], str)
+        and all(isinstance(n, int) and not isinstance(n, bool) for n in v[1:])
+        for k, v in files.items()
+    )
+
+
 def _read_manifest(path: Path, legacy: Path) -> tuple[dict | None, dict[str, list]]:
-    """The (format, pairs) a staging dir was made with, and its outputs."""
+    """The (format, pairs) a staging dir was made with, and its outputs;
+    (None, {}) when there is no usable record."""
     try:
         data = json.loads(path.read_text())
-        return {"format": data["format"], "pairs": data["pairs"]}, data["files"]
+        fingerprint = {"format": data["format"], "pairs": data["pairs"]}
+        if (
+            isinstance(fingerprint["format"], int)
+            and isinstance(fingerprint["pairs"], list)
+            and _valid_files(data["files"])
+        ):
+            return fingerprint, data["files"]
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    try:  # 0.4.x pull caches kept only a stamp
+    try:  # 0.4.x-era pull caches kept only a stamp
         data = json.loads(legacy.read_text())
-        return {"format": data["format"], "pairs": [list(p) for p in data["pairs"]]}, {}
+        if isinstance(data["format"], int) and isinstance(data["pairs"], list):
+            return {"format": data["format"], "pairs": [list(p) for p in data["pairs"]]}, {}
     except (OSError, ValueError, KeyError, TypeError):
-        return None, {}
+        pass
+    return None, {}
 
 
 def _write_manifest(path: Path, fingerprint: dict, files: dict[str, list]) -> None:
