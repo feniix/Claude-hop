@@ -8,17 +8,21 @@ Invariants enforced here, not in the CLI:
   on exit), unless ``force=True``.
 - The first pull that would merge into existing local sessions offers a
   tarball backup first (via the ``confirm`` callback).
+- One pull at a time writes to a session store (a lock in ``~/.claude``),
+  and Claude Code is checked for again right before the merge.
 """
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import fcntl
 import os
 import re
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +39,7 @@ from claude_hop.remap import PathMapper, encode_path, remap_file, remap_tree
 from claude_hop.transport import Transport
 
 _PULL_MARKER = ".claude-hop-pulled"
+_PULL_LOCK = ".claude-hop-pull.lock"
 
 RUNNING_MSG = (
     "Claude Code appears to be running — it flushes sessions to disk on exit, "
@@ -148,6 +153,22 @@ def _skipped_newer(transport: Transport, src: str, dst: str) -> list[str]:
         if len(parts) == 2 and len(parts[0]) >= 2 and parts[0][1] == "f":
             skipped.append(parts[1])
     return skipped
+
+
+@contextlib.contextmanager
+def _store_lock(local_home: Path) -> Iterator[None]:
+    """Hold an exclusive lock on the local session store for one pull."""
+    path = local_home / ".claude" / _PULL_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncError(
+                f"another claude-hop pull is writing to {path.parent / 'projects'} — "
+                "wait for it to finish"
+            ) from None
+        yield
 
 
 def _projects_dir(local_home: Path) -> Path:
@@ -289,7 +310,10 @@ def pull(
         raise SyncError(f"no sessions on the remote ({transport.remote_projects} is missing)")
     mapper = PathMapper.for_pull(local_home, target.home, mappings)
     backup: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="claude-hop-") as tmp:
+    with contextlib.ExitStack() as stack:
+        if not dry_run:
+            stack.enter_context(_store_lock(local_home))
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="claude-hop-"))
         raw = Path(tmp) / "raw"
         staging = Path(tmp) / "projects"
         raw.mkdir()
@@ -324,6 +348,9 @@ def pull(
             backup = _make_backup(dest, local_home)
 
         if not dry_run:
+            # Claude Code may have started during the fetch or the backup prompt.
+            if not force and claude_running():
+                raise SyncError(RUNNING_MSG)
             dest.mkdir(parents=True, exist_ok=True)
         log("merging into local sessions…")
         changes = transport.rsync(f"{staging}/", f"{dest}/", dry_run=dry_run)
@@ -427,7 +454,14 @@ def _make_backup(projects: Path, local_home: Path) -> Path:
     backups = local_home / ".claude" / "backups"
     backups.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = backups / f"claude-hop-projects-{stamp}.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        tar.add(projects, arcname="projects")
-    return path
+    for n in range(1, 1000):
+        suffix = "" if n == 1 else f"-{n}"
+        path = backups / f"claude-hop-projects-{stamp}{suffix}.tar.gz"
+        try:
+            # "x": never overwrite another pull's backup
+            with open(path, "xb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
+                tar.add(projects, arcname="projects")
+        except FileExistsError:
+            continue
+        return path
+    raise SyncError(f"could not pick a backup name in {backups}")

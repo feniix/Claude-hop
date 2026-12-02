@@ -1,8 +1,12 @@
 """Merge safety on pull: what the newer-wins merge must never do to local
 sessions (local-path remote, real rsync)."""
 
+import datetime
 import os
 import stat
+import tarfile
+
+import pytest
 
 from claude_hop import sync
 from claude_hop.remap import encode_path
@@ -34,3 +38,51 @@ def test_merge_keeps_local_directory_modes(homes, not_running):
     sync.pull(local_cfg(remote), local_home=local)
     assert stat.S_IMODE(mine.stat().st_mode) == 0o700
     assert (mine / "s1.jsonl").is_file()
+
+
+def test_claude_started_during_pull_stops_the_merge(homes, monkeypatch):
+    local, remote = homes
+    make_session(local, "work/mine")
+    make_session(remote, "work/webshop")
+    running = [False]
+    monkeypatch.setattr(sync, "claude_running", lambda: running[0])
+
+    def confirm(_msg):
+        running[0] = True  # Claude Code started while the prompt was open
+        return False
+
+    with pytest.raises(sync.SyncError, match="appears to be running"):
+        sync.pull(local_cfg(remote), local_home=local, confirm=confirm)
+    assert not local_project(local, "work/webshop").exists()
+
+
+def test_one_pull_at_a_time(homes, not_running):
+    local, remote = homes
+    make_session(remote, "work/webshop")
+    with sync._store_lock(local):
+        with pytest.raises(sync.SyncError, match="another claude-hop pull"):
+            sync.pull(local_cfg(remote), local_home=local)
+        sync.pull(local_cfg(remote), local_home=local, dry_run=True)  # reads only
+    sync.pull(local_cfg(remote), local_home=local)
+    assert (local_project(local, "work/webshop") / "s1.jsonl").is_file()
+
+
+def test_backups_in_the_same_second_do_not_overwrite(homes, monkeypatch):
+    local, _ = homes
+    make_session(local, "work/mine")
+
+    class Frozen(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 3, 4, 5)
+
+    monkeypatch.setattr(sync, "datetime", Frozen)
+    projects = local / ".claude" / "projects"
+    first = sync._make_backup(projects, local)
+    second = sync._make_backup(projects, local)
+    assert first != second
+    assert first.name == "claude-hop-projects-20260102-030405.tar.gz"
+    assert second.name == "claude-hop-projects-20260102-030405-2.tar.gz"
+    for path in (first, second):
+        with tarfile.open(path) as tar:
+            assert any(n.endswith("s1.jsonl") for n in tar.getnames())
