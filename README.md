@@ -122,6 +122,12 @@ extras (history/agents/skills) are skipped.
 
 - **Merge, never clobber.** rsync runs with `-u` (newer file wins) and never
   with `--delete` — a sync can only add or update sessions, never remove.
+  "Newer" is compared to the second: two copies written within the same
+  second count as equally new, and the incoming one is taken if it differs
+  in size. A pull leaves alone (and lists) any path that is a file on one
+  side and a directory or symlink on the other, and never changes the mode
+  of an existing local file or directory. Symlinks and special files from
+  the other side are not copied.
 - **Staging, not in-place.** Remapping happens in a temp dir;
   `~/.claude/projects/` is only ever touched by the merge itself.
 - **Refuses to run alongside Claude Code.** Sessions are flushed to disk on
@@ -130,6 +136,11 @@ extras (history/agents/skills) are skipped.
 - **First-pull backup.** The first pull that would merge into existing local
   sessions offers a tarball backup (`~/.claude/backups/`) before touching
   anything.
+- **One pull at a time.** A pull holds a lock in `~/.claude` while it
+  writes, and checks for Claude Code again right before merging.
+- **Mapping changes are caught.** After a full pull with different
+  mappings, the merge compares file contents once, so files whose remapped
+  size and mtime didn't change still get the new paths.
 
 ## Configuration
 

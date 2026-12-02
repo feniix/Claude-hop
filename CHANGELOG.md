@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `push`/`pull` from the command line refuse projects outside the home
+  directory again (the CLI always passed `force`, which skipped the check),
+  and the refusal's `[remotes.<name>.mappings]` line is no longer eaten by
+  Rich markup.
+- A pull no longer replaces a local file with a remote directory (or the
+  reverse) or writes through a symlinked local project dir: such paths are
+  left alone and listed.
+- A remote FIFO no longer hangs a pull; symlinks and special files from the
+  other side are not copied or followed. Merges no longer change the modes
+  of existing directories (`rsync -rlt` instead of `-a`).
+- Pulls into one session store are serialized by a lock; Claude Code is
+  checked for again right before the merge; first-pull backups made in the
+  same second no longer overwrite each other.
+- A mapping change that keeps path lengths now reaches local sessions: the
+  first full pull after it compares contents (`rsync -c`).
+- README: newer-wins compares whole seconds.
+
 ## [0.4.0] - 2026-07-07
 
 The "field feedback" release: every friction point reported from real
