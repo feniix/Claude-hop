@@ -570,6 +570,9 @@ def pull(
     verbose: bool = typer.Option(
         False, "--verbose", "-v", help="List files skipped because the destination was newer."
     ),
+    no_cache: bool = typer.Option(
+        False, "--no-cache", help="Fetch everything again instead of using the pull cache."
+    ),
 ) -> None:
     """Fetch a remote's sessions and merge them in (merge, newer file wins)."""
     cfg = _load_config()
@@ -591,6 +594,7 @@ def pull(
                 dry_run=dry_run,
                 force=force,
                 verbose=verbose,
+                use_cache=not no_cache,
                 confirm=confirm,
                 log=_prefixed_log(name),
             ),
@@ -606,6 +610,7 @@ def pull(
             dry_run=dry_run,
             force=force,
             verbose=verbose,
+            use_cache=not no_cache,
             confirm=confirm,
             log=_log,
         )
