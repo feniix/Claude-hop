@@ -473,6 +473,13 @@ def _render_report(report: sync_mod.SyncReport, done_msg: str) -> None:
         )
         for path in report.skipped:
             console.print(f"  [dim]{path}[/dim]")
+    if report.conflicts:
+        console.print(
+            f"[yellow]⚠ {len(report.conflicts)} path(s) left alone — a file on one side "
+            "is a directory or symlink on the other:[/yellow]"
+        )
+        for path in report.conflicts:
+            console.print(f"  [dim]{escape(path)}[/dim]")
     if report.summary and not report.dry_run:
         console.print(done_msg)
     _render_git_advisory(report)

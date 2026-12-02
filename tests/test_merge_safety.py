@@ -86,3 +86,45 @@ def test_backups_in_the_same_second_do_not_overwrite(homes, monkeypatch):
     for path in (first, second):
         with tarfile.open(path) as tar:
             assert any(n.endswith("s1.jsonl") for n in tar.getnames())
+
+
+def test_type_conflicts_are_left_alone_and_reported(homes, not_running, tmp_path):
+    local, remote = homes
+    theirs = make_session(remote, "work/webshop").parent
+    (theirs / "node").mkdir()
+    (theirs / "node" / "inner.txt").write_text("remote dir\n", encoding="utf-8")
+    (theirs / "a[1]*").write_text("remote file\n", encoding="utf-8")
+    (theirs / "plain.txt").write_text("remote\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    make_session(remote, "work/linked")
+
+    mine = local_project(local, "work/webshop")
+    mine.mkdir(parents=True)
+    (mine / "node").write_text("local file, newer\n", encoding="utf-8")
+    (mine / "a[1]*").mkdir()
+    local_project(local, "work/linked").symlink_to(elsewhere)
+
+    report = sync.pull(local_cfg(remote), local_home=local)
+
+    webshop = mine.name
+    assert sorted(report.conflicts) == sorted(
+        [f"{webshop}/node", f"{webshop}/a[1]*", local_project(local, "work/linked").name]
+    )
+    assert (mine / "node").read_text(encoding="utf-8") == "local file, newer\n"
+    assert (mine / "a[1]*").is_dir()
+    assert list(elsewhere.iterdir()) == []  # nothing written through the link
+    assert (mine / "s1.jsonl").is_file() and (mine / "plain.txt").is_file()
+
+
+def test_type_conflicts_hidden_from_verbose_skipped(homes, not_running):
+    local, remote = homes
+    theirs = make_session(remote, "work/webshop").parent
+    (theirs / "node").mkdir()
+    (theirs / "node" / "inner.txt").write_text("x\n", encoding="utf-8")
+    mine = local_project(local, "work/webshop")
+    mine.mkdir(parents=True)
+    (mine / "node").write_text("local\n", encoding="utf-8")
+    report = sync.pull(local_cfg(remote), local_home=local, verbose=True)
+    assert report.conflicts == [f"{mine.name}/node"]
+    assert report.skipped == []

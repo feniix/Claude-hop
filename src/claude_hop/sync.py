@@ -77,6 +77,7 @@ class SyncReport:
     dry_run: bool
     backup: Path | None = None
     skipped: list[str] = field(default_factory=list)  # dest was newer (--verbose)
+    conflicts: list[str] = field(default_factory=list)  # left alone: type differs locally
     git: list[tuple[str, GitState]] = field(default_factory=list)  # advisory
     summary: dict[str, ChangeSummary] = field(init=False)
 
@@ -141,14 +142,57 @@ def _outside_home_error(
     return SyncError("\n".join(lines))
 
 
-def _skipped_newer(transport: Transport, src: str, dst: str) -> list[str]:
+def _type_conflicts(staging: Path, dest: Path) -> list[str]:
+    """Paths the merge must leave alone, relative to ``staging``.
+
+    rsync never deletes, but it does replace a path whose type differs
+    (a local file where the remote has a directory, or the reverse), even
+    when the local side is newer, and it writes through a local symlink.
+    Returns each such path once, at the highest level it occurs.
+    """
+    conflicts: list[str] = []
+
+    def walk(rel: Path) -> None:
+        for entry in sorted((staging / rel).iterdir()):
+            sub = rel / entry.name
+            local = dest / sub
+            if not os.path.lexists(local):
+                continue
+            incoming_dir = entry.is_dir()
+            if local.is_symlink() or incoming_dir != local.is_dir():
+                conflicts.append(sub.as_posix())
+            elif incoming_dir:
+                walk(sub)
+
+    if staging.is_dir() and dest.is_dir():
+        walk(Path())
+    return conflicts
+
+
+def _exclude_file(paths: list[str], directory: Path) -> str | None:
+    """Write anchored rsync exclude patterns for ``paths``; None if empty."""
+    if not paths:
+        return None
+    path = directory / "conflicts.exclude"
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        for rel in paths:
+            # rsync reads a backslash as an escape once a pattern has a wildcard
+            fh.write("/" + re.sub(r"([*?\[\\])", r"\\\1", rel) + "\n")
+    return str(path)
+
+
+def _skipped_newer(
+    transport: Transport, src: str, dst: str, exclude_from: str | None = None
+) -> list[str]:
     """Files a just-finished -u merge skipped because dst was newer.
 
     Run AFTER the real transfer: a dry-run with the same flags minus -u
     would now transfer exactly the files -u refused (everything else was
     just synced and compares equal)."""
     skipped = []
-    for line in transport.rsync(src, dst, dry_run=True, newer_wins=False):
+    for line in transport.rsync(
+        src, dst, dry_run=True, newer_wins=False, exclude_from=exclude_from
+    ):
         parts = line.split(maxsplit=1)
         if len(parts) == 2 and len(parts[0]) >= 2 and parts[0][1] == "f":
             skipped.append(parts[1])
@@ -352,17 +396,23 @@ def pull(
             if not force and claude_running():
                 raise SyncError(RUNNING_MSG)
             dest.mkdir(parents=True, exist_ok=True)
+        conflicts = _type_conflicts(staging, dest)
+        excludes = _exclude_file(conflicts, Path(tmp))
         log("merging into local sessions…")
-        changes = transport.rsync(f"{staging}/", f"{dest}/", dry_run=dry_run)
+        changes = transport.rsync(
+            f"{staging}/", f"{dest}/", dry_run=dry_run, exclude_from=excludes
+        )
         skipped: list[str] = []
         if verbose and not dry_run:
-            skipped = _skipped_newer(transport, f"{staging}/", f"{dest}/")
+            skipped = _skipped_newer(transport, f"{staging}/", f"{dest}/", excludes)
         if remote_names is None:
             changes += _pull_extras(cfg, transport, local_home, mapper, Path(tmp), dry_run, log)
         if not dry_run:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch()
-    return SyncReport(changes=changes, dry_run=dry_run, backup=backup, skipped=skipped)
+    return SyncReport(
+        changes=changes, dry_run=dry_run, backup=backup, skipped=skipped, conflicts=conflicts
+    )
 
 
 def _relabel(lines: list[str], prefix: str) -> list[str]:

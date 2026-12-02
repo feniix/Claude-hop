@@ -145,7 +145,13 @@ class Transport:
             )
 
     def rsync(
-        self, src: str, dst: str, *, dry_run: bool = False, newer_wins: bool = True
+        self,
+        src: str,
+        dst: str,
+        *,
+        dry_run: bool = False,
+        newer_wins: bool = True,
+        exclude_from: str | None = None,
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
@@ -153,11 +159,14 @@ class Transport:
         ``-rlt``: recursive, symlinks as symlinks, mtimes; see the module
         docstring for what is left out on purpose.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
-        dry-run that surfaces files a real merge skipped.
+        dry-run that surfaces files a real merge skipped. ``exclude_from``
+        names a file of extra exclude patterns.
         """
         cmd = ["rsync", "-rlt", "--itemize-changes", "--exclude", "*.tmp"]
         if newer_wins:
             cmd.append("-u")
+        if exclude_from:
+            cmd.append(f"--exclude-from={exclude_from}")
         if dry_run:
             cmd.append("--dry-run")
         cmd += [src, dst]
