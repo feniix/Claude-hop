@@ -425,3 +425,22 @@ def test_init_refuses_relative_home(monkeypatch, tmp_path):
     result = runner.invoke(app, ["init"], input="\nnot/absolute\n")
     assert result.exit_code == 1
     assert "absolute" in result.output
+
+
+def _outside_project(home, cwd):
+    d = home / ".claude" / "projects" / encode_path(cwd)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "s1.jsonl").write_text(f'{{"cwd":"{cwd}"}}\n', encoding="utf-8")
+
+
+@requires_rsync
+@pytest.mark.parametrize("command", ["push", "pull"])
+def test_outside_home_refusal_reaches_the_cli(env, not_running, command):
+    local, remote, _ = env
+    _outside_project(local if command == "push" else remote, "/mnt/c/Users/tasos/proj")
+    result = runner.invoke(app, [command])
+    assert result.exit_code == 1
+    assert "outside the home directory" in result.output
+    assert "mappings]" in result.output
+    result = runner.invoke(app, [command, "--force"])
+    assert result.exit_code == 0, result.output
