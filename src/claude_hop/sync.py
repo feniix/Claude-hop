@@ -8,17 +8,23 @@ Invariants enforced here, not in the CLI:
   on exit), unless ``force=True``.
 - The first pull that would merge into existing local sessions offers a
   tarball backup first (via the ``confirm`` callback).
+- One pull at a time writes to a session store (a lock in ``~/.claude``),
+  and Claude Code is checked for again right before the merge.
 """
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import fcntl
+import hashlib
+import json
 import os
 import re
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +41,8 @@ from claude_hop.remap import PathMapper, encode_path, remap_file, remap_tree
 from claude_hop.transport import Transport
 
 _PULL_MARKER = ".claude-hop-pulled"
+_PULL_LOCK = ".claude-hop-pull.lock"
+_PULL_MAPPINGS = ".claude-hop-mappings.json"
 
 RUNNING_MSG = (
     "Claude Code appears to be running — it flushes sessions to disk on exit, "
@@ -72,6 +80,7 @@ class SyncReport:
     dry_run: bool
     backup: Path | None = None
     skipped: list[str] = field(default_factory=list)  # dest was newer (--verbose)
+    conflicts: list[str] = field(default_factory=list)  # left alone: type differs locally
     git: list[tuple[str, GitState]] = field(default_factory=list)  # advisory
     summary: dict[str, ChangeSummary] = field(init=False)
 
@@ -136,18 +145,113 @@ def _outside_home_error(
     return SyncError("\n".join(lines))
 
 
-def _skipped_newer(transport: Transport, src: str, dst: str) -> list[str]:
+def _type_conflicts(staging: Path, dest: Path) -> list[str]:
+    """Paths the merge must leave alone, relative to ``staging``.
+
+    rsync never deletes, but it does replace a path whose type differs
+    (a local file where the remote has a directory, or the reverse), even
+    when the local side is newer, and it writes through a local symlink.
+    Returns each such path once, at the highest level it occurs.
+    """
+    conflicts: list[str] = []
+
+    def walk(rel: Path) -> None:
+        for entry in sorted((staging / rel).iterdir()):
+            sub = rel / entry.name
+            local = dest / sub
+            if not os.path.lexists(local):
+                continue
+            incoming_dir = entry.is_dir()
+            if local.is_symlink() or incoming_dir != local.is_dir():
+                conflicts.append(sub.as_posix())
+            elif incoming_dir:
+                walk(sub)
+
+    if staging.is_dir() and dest.is_dir():
+        walk(Path())
+    return conflicts
+
+
+def _exclude_file(paths: list[str], directory: Path) -> str | None:
+    """Write anchored rsync exclude patterns for ``paths``; None if empty."""
+    if not paths:
+        return None
+    path = directory / "conflicts.exclude"
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        for rel in paths:
+            # rsync reads a backslash as an escape once a pattern has a wildcard
+            fh.write("/" + re.sub(r"([*?\[\\])", r"\\\1", rel) + "\n")
+    return str(path)
+
+
+def _skipped_newer(
+    transport: Transport, src: str, dst: str, exclude_from: str | None = None
+) -> list[str]:
     """Files a just-finished -u merge skipped because dst was newer.
 
     Run AFTER the real transfer: a dry-run with the same flags minus -u
     would now transfer exactly the files -u refused (everything else was
     just synced and compares equal)."""
     skipped = []
-    for line in transport.rsync(src, dst, dry_run=True, newer_wins=False):
+    for line in transport.rsync(
+        src, dst, dry_run=True, newer_wins=False, exclude_from=exclude_from
+    ):
         parts = line.split(maxsplit=1)
         if len(parts) == 2 and len(parts[0]) >= 2 and parts[0][1] == "f":
             skipped.append(parts[1])
     return skipped
+
+
+@contextlib.contextmanager
+def _store_lock(local_home: Path) -> Iterator[None]:
+    """Hold an exclusive lock on the local session store for one pull."""
+    path = local_home / ".claude" / _PULL_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncError(
+                f"another claude-hop pull is writing to {path.parent / 'projects'} — "
+                "wait for it to finish"
+            ) from None
+        yield
+
+
+def _mapping_fingerprint(mapper: PathMapper) -> str:
+    return hashlib.sha256(json.dumps(mapper.pairs).encode()).hexdigest()
+
+
+def _mapping_record(local_home: Path) -> Path:
+    return local_home / ".claude" / _PULL_MAPPINGS
+
+
+def _mappings_changed(local_home: Path, key: str, fingerprint: str) -> bool:
+    """True when the last full pull from ``key`` used other mappings.
+
+    A remapped file keeps its size and mtime, so after a same-length
+    mapping change ``rsync -u`` would see nothing to update. Unknown (no
+    record yet) counts as unchanged."""
+    try:
+        seen = json.loads(_mapping_record(local_home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    old = seen.get(key) if isinstance(seen, dict) else None
+    return isinstance(old, str) and old != fingerprint
+
+
+def _record_mappings(local_home: Path, key: str, fingerprint: str) -> None:
+    path = _mapping_record(local_home)
+    try:
+        seen = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    seen[key] = fingerprint
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(seen, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def _projects_dir(local_home: Path) -> Path:
@@ -289,7 +393,10 @@ def pull(
         raise SyncError(f"no sessions on the remote ({transport.remote_projects} is missing)")
     mapper = PathMapper.for_pull(local_home, target.home, mappings)
     backup: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="claude-hop-") as tmp:
+    with contextlib.ExitStack() as stack:
+        if not dry_run:
+            stack.enter_context(_store_lock(local_home))
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="claude-hop-"))
         raw = Path(tmp) / "raw"
         staging = Path(tmp) / "projects"
         raw.mkdir()
@@ -298,11 +405,11 @@ def pull(
             transport.rsync(transport.remote_projects_arg + "/", f"{raw}/")
         else:
             for name in remote_names:
-                target = raw / name
-                target.mkdir(parents=True, exist_ok=True)
+                project = raw / name
+                project.mkdir(parents=True, exist_ok=True)
                 transport.rsync(
                     transport.remote_arg(f"{transport.remote_projects}/{name}") + "/",
-                    f"{target}/",
+                    f"{project}/",
                 )
         if not force:
             outside = find_outside_home(raw, local_home, mapper)
@@ -324,18 +431,38 @@ def pull(
             backup = _make_backup(dest, local_home)
 
         if not dry_run:
+            # Claude Code may have started during the fetch or the backup prompt.
+            if not force and claude_running():
+                raise SyncError(RUNNING_MSG)
             dest.mkdir(parents=True, exist_ok=True)
+        conflicts = _type_conflicts(staging, dest)
+        excludes = _exclude_file(conflicts, Path(tmp))
+        mapping_key = f"{target.host}:{target.home}"
+        fingerprint = _mapping_fingerprint(mapper)
+        recheck = _mappings_changed(local_home, mapping_key, fingerprint)
+        if recheck:
+            log("mappings changed since the last pull — comparing contents…")
         log("merging into local sessions…")
-        changes = transport.rsync(f"{staging}/", f"{dest}/", dry_run=dry_run)
+        changes = transport.rsync(
+            f"{staging}/",
+            f"{dest}/",
+            dry_run=dry_run,
+            exclude_from=excludes,
+            checksum=recheck,
+        )
         skipped: list[str] = []
         if verbose and not dry_run:
-            skipped = _skipped_newer(transport, f"{staging}/", f"{dest}/")
+            skipped = _skipped_newer(transport, f"{staging}/", f"{dest}/", excludes)
         if remote_names is None:
             changes += _pull_extras(cfg, transport, local_home, mapper, Path(tmp), dry_run, log)
         if not dry_run:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch()
-    return SyncReport(changes=changes, dry_run=dry_run, backup=backup, skipped=skipped)
+            if remote_names is None:  # a selection doesn't settle the other projects
+                _record_mappings(local_home, mapping_key, fingerprint)
+    return SyncReport(
+        changes=changes, dry_run=dry_run, backup=backup, skipped=skipped, conflicts=conflicts
+    )
 
 
 def _relabel(lines: list[str], prefix: str) -> list[str]:
@@ -427,7 +554,14 @@ def _make_backup(projects: Path, local_home: Path) -> Path:
     backups = local_home / ".claude" / "backups"
     backups.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = backups / f"claude-hop-projects-{stamp}.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        tar.add(projects, arcname="projects")
-    return path
+    for n in range(1, 1000):
+        suffix = "" if n == 1 else f"-{n}"
+        path = backups / f"claude-hop-projects-{stamp}{suffix}.tar.gz"
+        try:
+            # "x": never overwrite another pull's backup
+            with open(path, "xb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
+                tar.add(projects, arcname="projects")
+        except FileExistsError:
+            continue
+        return path
+    raise SyncError(f"could not pick a backup name in {backups}")

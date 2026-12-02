@@ -5,7 +5,10 @@ this machine, and rsync runs purely locally. Integration tests use this;
 it also works for syncing to a mounted disk.
 
 Safety: rsync always runs with ``-u`` (newer file wins) and never with
-``--delete`` — a sync can only add or update, never remove.
+``--delete`` — a sync can only add or update, never remove. It runs with
+``-rlt`` rather than ``-a``: no devices or special files (a FIFO would hang
+the remap), and no permissions, so a merge never changes the mode of an
+existing file or directory (new ones get the source mode minus the umask).
 """
 
 from __future__ import annotations
@@ -142,17 +145,33 @@ class Transport:
             )
 
     def rsync(
-        self, src: str, dst: str, *, dry_run: bool = False, newer_wins: bool = True
+        self,
+        src: str,
+        dst: str,
+        *,
+        dry_run: bool = False,
+        newer_wins: bool = True,
+        exclude_from: str | None = None,
+        checksum: bool = False,
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
         ``-u`` keeps whichever file is newer; nothing is ever deleted.
+        ``-rlt``: recursive, symlinks as symlinks, mtimes; see the module
+        docstring for what is left out on purpose.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
-        dry-run that surfaces files a real merge skipped.
+        dry-run that surfaces files a real merge skipped. ``exclude_from``
+        names a file of extra exclude patterns. ``checksum`` compares
+        contents, not size and mtime, to find files that differ (``-u``
+        still keeps a newer destination file).
         """
-        cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
+        cmd = ["rsync", "-rlt", "--itemize-changes", "--exclude", "*.tmp"]
         if newer_wins:
             cmd.append("-u")
+        if exclude_from:
+            cmd.append(f"--exclude-from={exclude_from}")
+        if checksum:
+            cmd.append("-c")
         if dry_run:
             cmd.append("--dry-run")
         cmd += [src, dst]

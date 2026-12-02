@@ -14,6 +14,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from claude_hop import __version__
@@ -81,7 +82,7 @@ def _local_home() -> Path:
 
 
 def _fail(exc: Exception) -> typer.Exit:
-    console.print(f"[red]✗[/red] {exc}")
+    console.print(f"[red]✗[/red] {escape(str(exc))}")
     return typer.Exit(1)
 
 
@@ -418,8 +419,8 @@ def _run_all(
             report = operation(name)
         except _FAILURES as e:
             failures += 1
-            console.print(f"[red]✗[/red] {e}")
-            table.add_row(name, f"[red]✗ {e}[/red]", "—")
+            console.print(f"[red]✗[/red] {escape(str(e))}")
+            table.add_row(name, f"[red]✗ {escape(str(e))}[/red]", "—")
             continue
         _summary_block(report)
         result = "[cyan]dry run[/cyan]" if report.dry_run else "[green]✓ synced[/green]"
@@ -472,6 +473,13 @@ def _render_report(report: sync_mod.SyncReport, done_msg: str) -> None:
         )
         for path in report.skipped:
             console.print(f"  [dim]{path}[/dim]")
+    if report.conflicts:
+        console.print(
+            f"[yellow]⚠ {len(report.conflicts)} path(s) left alone — a file on one side "
+            "is a directory or symlink on the other:[/yellow]"
+        )
+        for path in report.conflicts:
+            console.print(f"  [dim]{escape(path)}[/dim]")
     if report.summary and not report.dry_run:
         console.print(done_msg)
     _render_git_advisory(report)
@@ -525,7 +533,7 @@ def push(
                 local_home=home,
                 projects=selectors or None,
                 dry_run=dry_run,
-                force=True,
+                force=force,
                 verbose=verbose,
                 check_git=check_git,
                 log=_prefixed_log(name),
@@ -540,7 +548,7 @@ def push(
             local_home=home,
             projects=selectors or None,
             dry_run=dry_run,
-            force=True,
+            force=force,
             verbose=verbose,
             check_git=check_git,
             log=_log,
@@ -581,7 +589,7 @@ def pull(
                 local_home=home,
                 projects=selectors or None,
                 dry_run=dry_run,
-                force=True,
+                force=force,
                 verbose=verbose,
                 confirm=confirm,
                 log=_prefixed_log(name),
@@ -596,7 +604,7 @@ def pull(
             local_home=home,
             projects=selectors or None,
             dry_run=dry_run,
-            force=True,
+            force=force,
             verbose=verbose,
             confirm=confirm,
             log=_log,
@@ -635,7 +643,7 @@ def diff(
             )
         )
     except _FAILURES as e:
-        console.print(f"[yellow]~[/yellow] {e}")
+        console.print(f"[yellow]~[/yellow] {escape(str(e))}")
     console.print(f"\n[bold]Incoming[/bold] (pull ← {where})")
     try:
         _summary_block(
@@ -649,7 +657,7 @@ def diff(
             )
         )
     except _FAILURES as e:
-        console.print(f"[yellow]~[/yellow] {e}")
+        console.print(f"[yellow]~[/yellow] {escape(str(e))}")
 
 
 @app.command()

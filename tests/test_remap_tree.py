@@ -132,3 +132,24 @@ def test_specific_mapping_applied_in_tree(tmp_path):
     assert webshop.is_dir()
     session = (webshop / "session-1.jsonl").read_text(encoding="utf-8")
     assert "/Users/alice/projects/webshop" in session
+
+
+def test_symlinks_and_special_files_are_left_out(tmp_path):
+    src = make_projects(tmp_path)
+    webshop = src / "-home-alice-work-webshop"
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "key.jsonl").write_text("private\n", encoding="utf-8")
+    (webshop / "link.jsonl").symlink_to(secret / "key.jsonl")
+    (webshop / "linkdir").symlink_to(secret)
+    (src / "-home-alice-linked").symlink_to(secret)
+    os.mkfifo(webshop / "pipe.jsonl")
+
+    dest = tmp_path / "staging"
+    remap_tree(src, dest, PathMapper.for_push(LOCAL, REMOTE))  # would block on the FIFO
+
+    out = dest / "-Users-alice-work-webshop"
+    assert (out / "session-1.jsonl").is_file()
+    for name in ("link.jsonl", "linkdir", "pipe.jsonl"):
+        assert not os.path.lexists(out / name)
+    assert not os.path.lexists(dest / "-Users-alice-linked")

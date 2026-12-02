@@ -12,8 +12,10 @@ rewrite as ordered, single-pass string substitution.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -138,22 +140,34 @@ def remap_tree(
     ``only`` limits the copy to the named project directories.
 
     ``src_root`` is never modified; mtimes are preserved so a later
-    ``rsync -u`` merge keeps whichever side is newer.
+    ``rsync -u`` merge keeps whichever side is newer. Only real directories
+    and regular files are copied: symlinks (never followed, so a link can't
+    pull in its target's contents) and special files are left out.
     """
     dest_root.mkdir(parents=True, exist_ok=True)
-    for proj in sorted(p for p in src_root.iterdir() if p.is_dir()):
+    for proj in sorted(p for p in src_root.iterdir() if _real_dir(p)):
         if only is not None and proj.name not in only:
             continue
         target = dest_root / mapper.remap_dirname(proj.name)
         target.mkdir(parents=True, exist_ok=True)
-        for f in sorted(proj.rglob("*")):
-            out = target / f.relative_to(proj)
-            if f.is_dir():
-                out.mkdir(parents=True, exist_ok=True)
-            elif f.suffix == ".jsonl":
-                remap_file(f, out, mapper)
-            else:
-                shutil.copy2(f, out)
+        for dirpath, dirnames, filenames in os.walk(proj):
+            here = Path(dirpath)
+            dirnames[:] = sorted(d for d in dirnames if _real_dir(here / d))
+            out_dir = target / here.relative_to(proj)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for name in sorted(filenames):
+                f = here / name
+                if not stat.S_ISREG(f.lstat().st_mode):
+                    continue
+                if f.suffix == ".jsonl":
+                    remap_file(f, out_dir / name, mapper)
+                else:
+                    shutil.copy2(f, out_dir / name)
+
+
+def _real_dir(path: Path) -> bool:
+    """A directory that is not a symlink to one."""
+    return stat.S_ISDIR(path.lstat().st_mode)
 
 
 def remap_file(src: Path, out: Path, mapper: PathMapper) -> None:
